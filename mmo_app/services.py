@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable
 
 from .database import Database, utc_now
-from .settings import DEFAULT_GPM_API_URL, Settings
+from .settings import DEFAULT_GPM_API_URL, Settings, bundled_path
 
 LOGGER = logging.getLogger(__name__)
 YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -462,6 +462,17 @@ class DownloadHandler:
                 return {name: {}}
         return {}
 
+    @staticmethod
+    def yt_dlp_binary(settings) -> str:
+        """Prefer the updater-managed yt-dlp.exe, then a bundled copy."""
+        for candidate in (
+            Path(settings.data_dir) / "bin" / "yt-dlp.exe",
+            bundled_path("tools", "yt-dlp", "yt-dlp.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+        return ""
+
     def run(self, job) -> None:
         with self.db.connect() as connection:
             media = connection.execute(
@@ -481,10 +492,6 @@ class DownloadHandler:
         target = Path(self.settings.download_dir) / \
             (media["channel_id"] or "unknown")
         target.mkdir(parents=True, exist_ok=True)
-        try:
-            import yt_dlp
-        except ImportError as exc:
-            raise RuntimeError("Thiếu dependency yt-dlp") from exc
         options = {
             "outtmpl": str(target / "%(title).180B [%(id)s].%(ext)s"),
             "format": self.download_format(self.settings.download_quality),
@@ -506,6 +513,16 @@ class DownloadHandler:
         if ffmpeg_binary and (ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
             options["ffmpeg_location"] = ffmpeg_binary
         orientation_filter = self._source_orientation_filter()
+        binary = self.yt_dlp_binary(self.settings)
+        if binary:
+            self._run_binary_download(
+                binary, media, job, job_payload, target, orientation_filter,
+                cookies_path, js_runtimes, ffmpeg_binary)
+            return
+        try:
+            import yt_dlp
+        except ImportError as exc:
+            raise RuntimeError("Thiếu dependency yt-dlp") from exc
         with _hide_child_console_windows():
             with yt_dlp.YoutubeDL(options) as ydl:
                 if orientation_filter != "both":
@@ -524,6 +541,79 @@ class DownloadHandler:
                         )
                 info = ydl.extract_info(media["source_url"], download=True)
                 path = Path(ydl.prepare_filename(info))
+        self._finish_download(job, media, job_payload, path, orientation_filter)
+
+    def _run_binary_download(self, binary: str, media, job, job_payload,
+                             target: Path, orientation_filter: str,
+                             cookies_path: str, js_runtimes: dict,
+                             ffmpeg_binary: str) -> None:
+        base = [binary, "--ignore-config", "--no-warnings",
+                "--no-progress", "--no-playlist"]
+        if cookies_path:
+            base += ["--cookies", cookies_path]
+        if js_runtimes:
+            base += ["--js-runtimes", next(iter(js_runtimes))]
+        if ffmpeg_binary and (
+                ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
+            base += ["--ffmpeg-location", ffmpeg_binary]
+        if orientation_filter != "both":
+            result = self._run_ytdlp_binary(
+                [*base, "--dump-single-json", "--skip-download",
+                 media["source_url"]],
+                timeout=120,
+            )
+            try:
+                metadata = json.loads((result.stdout or "").strip())
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    "yt-dlp binary không trả JSON metadata hợp lệ") from exc
+            dimensions = self._metadata_dimensions(metadata)
+            if dimensions and not self._orientation_allowed(
+                    dimensions, orientation_filter):
+                self._skip_for_orientation(
+                    job, media, dimensions, orientation_filter,
+                    "metadata trước khi tải")
+                return
+            if not dimensions:
+                self.db.event(
+                    job["id"] if job and "id" in job.keys() else None,
+                    "INFO",
+                    "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
+                )
+        template = str(target / "%(title).180B [%(id)s].%(ext)s")
+        result = self._run_ytdlp_binary(
+            [*base, "-f", self.download_format(self.settings.download_quality),
+             "--merge-output-format", "mp4", "-o", template,
+             "--print", "after_move:filepath", media["source_url"]],
+        )
+        lines = [line.strip() for line in (result.stdout or "").splitlines()
+                 if line.strip()]
+        if not lines:
+            raise RuntimeError(
+                "yt-dlp binary kết thúc nhưng không trả đường dẫn file")
+        self._finish_download(
+            job, media, job_payload, Path(lines[-1]), orientation_filter)
+
+    @staticmethod
+    def _run_ytdlp_binary(args: list[str], timeout: int | None = None):
+        result = run_tracked(
+            args,
+            timeout=timeout,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_hidden_subprocess_kwargs(),
+        )
+        if result.returncode != 0:
+            detail = "\n".join(
+                part for part in (result.stderr, result.stdout) if part).strip()
+            raise RuntimeError(
+                f"yt-dlp binary lỗi (exit {result.returncode}): {detail[-2000:]}")
+        return result
+
+    def _finish_download(self, job, media, job_payload, path: Path,
+                         orientation_filter: str) -> None:
         if not path.exists() and path.suffix.lower() != ".mp4":
             path = path.with_suffix(".mp4")
         if not path.is_file() or path.stat().st_size <= 0:
@@ -1749,6 +1839,39 @@ class UploadHandler:
     TIKTOK_UPLOAD_TIMEOUT_MS = 150_000
     TIKTOK_UPLOAD_MAX_ATTEMPTS = 2
     TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload"
+    TIKTOK_CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
+    TIKTOK_REGION_URLS = (
+        ("https://ipwho.is/", "country_code"),
+        ("https://api.country.is/", "country"),
+    )
+    TIKTOK_CONFIRM_POST_TEXT = re.compile(
+        r"^("
+        r"Post now|Publish now|Đăng ngay|Tiếp tục đăng|"
+        r"Publicar ahora|Publicar agora|Publicar ya|"
+        r"Publier maintenant|Jetzt posten|Jetzt veröffentlichen|"
+        r"Pubblica ora|Posting sekarang|Terbitkan sekarang|"
+        r"Siarkan sekarang|Nu plaatsen|Nu publiceren|"
+        r"Opublikuj teraz|Şimdi paylaş|I-post ngay|I-post na|"
+        r"今すぐ投稿|立即发布|지금 게시"
+        r")$",
+        re.IGNORECASE,
+    )
+    TIKTOK_PUBLISH_SUCCESS_TEXT = re.compile(
+        r"("
+        r"successfully (posted|published|scheduled)|"
+        r"post (was )?(published|scheduled)|video (was )?published|"
+        r"đã đăng|đăng thành công|đã lên lịch|"
+        r"se ha publicado|publicado con éxito|programado|"
+        r"foi publicado|publicado com sucesso|agendado|"
+        r"publié|programmé|veröffentlicht|geplant|"
+        r"pubblicato|programmato|"
+        r"berhasil diunggah|dipublikasikan|dijadwalkan|diterbitkan|"
+        r"gepubliceerd|ingepland|opublikowano|zaplanowano|"
+        r"yayınlandı|planlandı|na-publish|naka-iskedyul|"
+        r"投稿しました|公開|予約|已发布|发布成功|已安排"
+        r")",
+        re.IGNORECASE,
+    )
     _account_locks: dict[int, threading.Lock] = {}
     _account_locks_guard = threading.Lock()
 
@@ -1804,11 +1927,21 @@ class UploadHandler:
                       f"TikTok manual upload: bắt đầu file {path}")
         cdp_url = self._start_gpm_profile(
             gpm_profile_id, account_id or 0, job_id)
+        expected_region = ""
+        if account_id:
+            with self.db.connect() as connection:
+                account = connection.execute(
+                    "SELECT region FROM tiktok_accounts WHERE id=?", (account_id,)
+                ).fetchone()
+            if account:
+                expected_region = str(account["region"] or "")
         self._playwright_upload(
             path,
             caption,
             cdp_url,
             log=lambda message: self.db.event(job_id, "INFO", message),
+            expected_region=expected_region,
+            warn=lambda message: self.db.event(job_id, "WARNING", message),
         )
         if account_id:
             with self.db.connect() as connection:
@@ -1827,7 +1960,7 @@ class UploadHandler:
         with self.db.connect() as connection:
             task = connection.execute(
                 """SELECT u.*,a.path,t.endpoint,t.mode,t.gpm_profile_id,t.daily_limit,t.posts_today,
-                          t.counter_date,t.publish_enabled,t.active
+                          t.counter_date,t.publish_enabled,t.active,t.region
                 FROM upload_tasks u JOIN artifacts a ON a.id=u.artifact_id
                 JOIN tiktok_accounts t ON t.id=u.account_id WHERE u.id=?""", (payload["task_id"],)
             ).fetchone()
@@ -1886,6 +2019,9 @@ class UploadHandler:
             task["caption"],
             cdp_url,
             log=lambda message: self.db.event(job_id, "INFO", message),
+            expected_region=str(task["region"] or ""),
+            check_existing=True,
+            warn=lambda message: self.db.event(job_id, "WARNING", message),
         )
         with self.db.connect() as connection:
             connection.execute(
@@ -1925,13 +2061,18 @@ class UploadHandler:
         return cdp_url
 
     @staticmethod
-    def _playwright_upload(path: Path, caption: str, cdp_url: str, log: Callable[[str], None] | None = None) -> None:
+    def _playwright_upload(path: Path, caption: str, cdp_url: str,
+                           log: Callable[[str], None] | None = None,
+                           expected_region: str = "",
+                           check_existing: bool = False,
+                           warn: Callable[[str], None] | None = None) -> None:
         if not cdp_url:
             raise ManualAction(
                 "Chưa cấu hình CDP URL hoặc GPM profile cho TikTok")
         normalized_cdp_url = GpmLoginClient._normalize_cdp_url(
             cdp_url) or cdp_url
         emit = log or (lambda _message: None)
+        emit_warning = warn or emit
         if normalized_cdp_url != cdp_url:
             emit(
                 f"TikTok: chuyển CDP local sang HTTP endpoint {normalized_cdp_url} để upload file lớn ổn định hơn")
@@ -1948,9 +2089,15 @@ class UploadHandler:
             if not browser.contexts:
                 raise ManualAction("Browser CDP không có context")
             context = browser.contexts[0]
+            UploadHandler._check_tiktok_region(
+                context, expected_region, log=emit)
             last_oom_error: TikTokBrowserOutOfMemory | None = None
             for attempt in range(1, UploadHandler.TIKTOK_UPLOAD_MAX_ATTEMPTS + 1):
                 UploadHandler._close_stale_tiktok_upload_pages(context, log=emit)
+                if check_existing and UploadHandler._recent_post_matches_caption(
+                        context, caption, log=emit, warn=emit_warning):
+                    emit("TikTok: video đã có trên trang nội dung TikTok, bỏ qua đăng trùng")
+                    return
                 page = context.new_page()
                 crash_state = UploadHandler._attach_tiktok_crash_monitor(page, log=emit)
                 emit("TikTok: đã mở tab upload mới để tránh giữ preview video cũ trong bộ nhớ")
@@ -1988,14 +2135,16 @@ class UploadHandler:
                     UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
                     emit("TikTok: đang bấm Post")
                     UploadHandler._human_click(page, post)
-                    UploadHandler._confirm_tiktok_post_if_needed(page)
-                    try:
-                        page.wait_for_url(re.compile(
-                            r"^(?!.*\/upload).*$"), timeout=upload_timeout)
-                    except Exception as exc:
-                        if UploadHandler._is_tiktok_browser_oom_error(exc) or UploadHandler._page_has_tiktok_browser_oom(page, crash_state):
-                            raise TikTokBrowserOutOfMemory(str(exc)) from exc
-                        raise
+                    UploadHandler._wait_for_tiktok_publish_result(
+                        page,
+                        context,
+                        caption,
+                        post,
+                        timeout=upload_timeout,
+                        log=emit,
+                        warn=emit_warning,
+                        crash_state=crash_state,
+                    )
                     emit("TikTok: đăng video hoàn tất")
                     return
                 except TikTokBrowserOutOfMemory as exc:
@@ -2219,9 +2368,9 @@ class UploadHandler:
                 continue
         try:
             page.keyboard.press("Enter")
-            return True
         except Exception:
-            return False
+            pass
+        return False
 
     @staticmethod
     def _find_tiktok_post_button(page):
@@ -2387,29 +2536,6 @@ class UploadHandler:
         raise last_error
 
     @staticmethod
-    def _wait_for_tiktok_upload_form(page, timeout: int = 45_000) -> bool:
-        """Wait until TikTok leaves the select-file state and shows the upload details form."""
-        deadline = time.time() + timeout / 1000
-        last_error = None
-        while time.time() < deadline:
-            if UploadHandler._has_tiktok_upload_form(page, timeout=1_000):
-                return True
-            try:
-                body_text = page.locator("body").inner_text(timeout=1_000)
-                if re.search(r"(Uploading|Processing|Đang tải|Đang xử lý|Caption|Description|Mô tả|Hashtag)", body_text, re.IGNORECASE):
-                    return True
-            except Exception as exc:
-                last_error = exc
-            try:
-                page.wait_for_timeout(500)
-            except Exception:
-                time.sleep(0.5)
-        if last_error:
-            raise last_error
-        raise RuntimeError(
-            "TikTok đã nhận file nhưng chưa hiển thị form caption/upload details")
-
-    @staticmethod
     def _has_tiktok_upload_form(page, timeout: int = 1_000) -> bool:
         try:
             UploadHandler._find_tiktok_caption_editor(page, timeout=timeout)
@@ -2420,6 +2546,7 @@ class UploadHandler:
     @staticmethod
     def _find_tiktok_caption_editor(page, timeout: int = 20 * 60_000, crash_state: dict | None = None):
         selectors = (
+            '.public-DraftEditor-content',
             '[contenteditable="true"][role="combobox"]',
             '[contenteditable="true"]',
             '[contenteditable="true"][role="textbox"]',
@@ -2502,6 +2629,27 @@ class UploadHandler:
             url = page.url or ""
         except Exception:
             pass
+        structural_checks = (
+            (
+                ('[data-e2e*="login" i]', '[data-e2e="login-modal"]', 'a[href*="/login"]'),
+                "TikTok đang mở màn hình đăng nhập. Hãy đăng nhập đúng Chrome profile/CDP port rồi chạy lại job.",
+            ),
+            (
+                ('iframe[src*="captcha" i]', '[data-e2e*="captcha" i]', '[id*="captcha" i]'),
+                "TikTok đang yêu cầu xác minh/captcha trên Chrome profile này. Hãy xử lý thủ công trong Chrome rồi chạy lại job.",
+            ),
+            (
+                ('[data-e2e*="error" i]', '[role="alert"][data-e2e*="error" i]'),
+                "Trang upload TikTok đang báo lỗi. Hãy tải lại trang trong Chrome CDP rồi chạy lại job.",
+            ),
+        )
+        for selectors, message in structural_checks:
+            for selector in selectors:
+                try:
+                    if page.locator(selector).first.is_visible(timeout=500):
+                        return message
+                except Exception:
+                    continue
         checks = (
             (r"(Log in|Login|Sign up|Đăng nhập|Đăng ký)",
              "TikTok đang mở màn hình đăng nhập. Hãy đăng nhập đúng Chrome profile/CDP port rồi chạy lại job."),
@@ -2529,19 +2677,240 @@ class UploadHandler:
         return f"TikTok chưa sẵn sàng upload tại URL hiện tại: {url or 'không đọc được URL'}. Kiểm tra đúng CDP URL/profile và trạng thái đăng nhập."
 
     @staticmethod
-    def _confirm_tiktok_post_if_needed(page) -> bool:
-        """Click TikTok's secondary safety confirmation if it appears after Post."""
-        candidates = []
+    def _normalize_region(value) -> str:
+        return str(value or "").strip().upper()
+
+    @classmethod
+    def _region_matches(cls, expected_region, actual_region) -> bool:
+        expected = cls._normalize_region(expected_region)
+        if not expected:
+            return True
+        return cls._normalize_region(actual_region) == expected
+
+    @staticmethod
+    def _detect_exit_country(context, log: Callable[[str], None] | None = None) -> str:
+        emit = log or (lambda _message: None)
+        page = context.new_page()
         try:
-            candidates.append(
-                page.get_by_role(
-                    "button",
-                    name=re.compile(
-                        r"^(Post now|Đăng ngay|Tiếp tục đăng)$", re.IGNORECASE),
-                ).first
-            )
+            for url, key in UploadHandler.TIKTOK_REGION_URLS:
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=15_000)
+                    raw = page.locator("body").inner_text(timeout=5_000)
+                    payload = json.loads(raw)
+                    code = str(
+                        payload.get(key) or payload.get("country_code")
+                        or payload.get("country") or ""
+                    ).strip().upper()
+                    if len(code) == 2:
+                        return code
+                except Exception as exc:
+                    emit(f"TikTok: không đọc được region từ {url}: {exc}")
+            return ""
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _check_tiktok_region(context, expected_region, log: Callable[[str], None] | None = None) -> None:
+        emit = log or (lambda _message: None)
+        expected = UploadHandler._normalize_region(expected_region)
+        if not expected:
+            return
+        actual = UploadHandler._detect_exit_country(context, log=emit)
+        if not actual:
+            raise ManualAction(
+                "TikTok: không xác định được quốc gia exit IP của GPM profile; "
+                "không đăng để tránh sai region. Kiểm tra mạng/proxy trong GPM Login rồi Thử lại.")
+        if not UploadHandler._region_matches(expected, actual):
+            raise ManualAction(
+                f"TikTok: sai region — exit IP đang là {actual}, tài khoản yêu cầu {expected}. "
+                "Kiểm tra proxy trong GPM Login rồi Thử lại.")
+        emit(f"TikTok: region exit IP {actual} khớp tài khoản {expected}")
+
+    @staticmethod
+    def _post_caption_match_key(caption: str) -> str:
+        lines = [" ".join(line.split())
+                 for line in (caption or "").splitlines() if line.strip()]
+        if not lines:
+            return ""
+        first = lines[0]
+        if not re.search(r"\(\d+\)$", first):
+            if re.search(r"\(\d+\)$", lines[-1]):
+                # Fixed multi-line caption: the part marker sits at the end and
+                # content cards may truncate it, so a match proves nothing.
+                return ""
+        return first if len(first) >= 8 else ""
+
+    @staticmethod
+    def _caption_key_matches(key: str, text: str) -> bool:
+        normalized = " ".join((text or "").split()).casefold()
+        return bool(key) and key.casefold() in normalized
+
+    @staticmethod
+    def _recent_post_matches_caption(context, caption: str,
+                                     log: Callable[[str], None] | None = None,
+                                     warn: Callable[[str], None] | None = None) -> bool:
+        emit = log or (lambda _message: None)
+        emit_warning = warn or emit
+        key = UploadHandler._post_caption_match_key(caption)
+        if not key:
+            emit("TikTok: caption không đủ khác biệt để kiểm tra đăng trùng, bỏ qua")
+            return False
+        page = context.new_page()
+        try:
+            page.goto(UploadHandler.TIKTOK_CONTENT_URL,
+                      wait_until="domcontentloaded", timeout=15_000)
+            texts: list[str] = []
+            for selector in (
+                '[data-e2e="post-item"]',
+                '[data-e2e="post_video_item"]',
+                '[data-e2e="content-item"]',
+                '[data-e2e*="post-item"]',
+            ):
+                try:
+                    items = page.locator(selector)
+                    count = int(items.count())
+                except Exception:
+                    continue
+                for index in range(min(count, 10)):
+                    try:
+                        texts.append(items.nth(index).inner_text(timeout=2_000))
+                    except Exception:
+                        continue
+                if texts:
+                    break
+            if not texts:
+                emit("TikTok: không thấy selector danh sách post, so caption trên toàn trang nội dung")
+                texts.append(page.locator("body").inner_text(timeout=5_000))
+            return any(UploadHandler._caption_key_matches(key, text) for text in texts)
+        except Exception as exc:
+            emit_warning(
+                f"TikTok: không đọc được danh sách post gần nhất, bỏ qua kiểm tra đăng trùng: {exc}")
+            return False
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _has_tiktok_publish_success_text(page) -> bool:
+        for selector in (
+            '[role="alert"]',
+            '[data-e2e*="success"]',
+            '[data-e2e*="toast"]',
+            '[class*="toast" i]',
+            '[class*="Toast"]',
+            '[class*="snackbar" i]',
+        ):
+            try:
+                text = page.locator(selector).first.inner_text(timeout=500)
+            except Exception:
+                continue
+            if text and UploadHandler.TIKTOK_PUBLISH_SUCCESS_TEXT.search(text):
+                return True
+        try:
+            url = str(page.url or "")
+            if "/tiktokstudio/content" in url:
+                # The content list labels old posts as published; only the
+                # exact caption check can prove this upload exists.
+                return False
+            body = page.locator("body").inner_text(timeout=1_000)
+        except Exception:
+            return False
+        return bool(UploadHandler.TIKTOK_PUBLISH_SUCCESS_TEXT.search(body))
+
+    @staticmethod
+    def _wait_for_tiktok_publish_result(page, context, caption: str, post,
+                                        timeout: int = 150_000,
+                                        log: Callable[[str], None] | None = None,
+                                        warn: Callable[[str], None] | None = None,
+                                        crash_state: dict | None = None) -> None:
+        emit = log or (lambda _message: None)
+        emit_warning = warn or emit
+        deadline = time.monotonic() + timeout / 1000
+        start = time.monotonic()
+        next_content_check = 0.0
+        clicked_post_again = False
+        emit("TikTok: đã bấm Post, đang chờ xác nhận đăng")
+        while time.monotonic() < deadline:
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            UploadHandler._confirm_tiktok_post_if_needed(
+                page, timeout=500, log=emit)
+            if UploadHandler._is_tiktok_upload_page(page):
+                if (not clicked_post_again
+                        and time.monotonic() - start > 5
+                        and UploadHandler._is_tiktok_post_button_ready(post, timeout=500)):
+                    emit("TikTok: nút Post vẫn còn, bấm lại một lần")
+                    UploadHandler._human_click(page, post)
+                    clicked_post_again = True
+            else:
+                try:
+                    url = str(page.url or "")
+                except Exception:
+                    url = ""
+                crashed = (
+                    not url or url.startswith("about:")
+                    or "chrome-error://" in url
+                )
+                if not crashed:
+                    if UploadHandler._has_tiktok_publish_success_text(page):
+                        emit("TikTok: TikTok báo đăng thành công")
+                        return
+                    now = time.monotonic()
+                    if now >= next_content_check:
+                        next_content_check = now + 10
+                        if UploadHandler._recent_post_matches_caption(
+                                context, caption, log=emit, warn=emit_warning):
+                            emit("TikTok: đã xác nhận post trên trang nội dung")
+                            return
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        raise ManualAction(
+            "TikTok: bấm Post nhưng chưa xác nhận được đăng thành công "
+            "(URL, toast, hoặc danh sách post). Kiểm tra TikTok trong GPM profile rồi bấm "
+            "Thử lại; app không tự đăng lại để tránh đăng trùng.")
+
+    @staticmethod
+    def _confirm_tiktok_post_if_needed(page, timeout: int = 3_000,
+                                       log: Callable[[str], None] | None = None) -> bool:
+        """Click TikTok's secondary post confirmation dialog in any locale."""
+        emit = log or (lambda _message: None)
+
+        def click_candidate(candidate) -> bool:
+            try:
+                candidate.wait_for(state="visible", timeout=timeout)
+                UploadHandler._human_click(page, candidate, timeout=timeout)
+                return True
+            except Exception:
+                return False
+
+        try:
+            candidate = page.get_by_role(
+                "button", name=UploadHandler.TIKTOK_CONFIRM_POST_TEXT).first
+            if click_candidate(candidate):
+                emit("TikTok: đã bấm xác nhận đăng lần hai")
+                return True
         except Exception:
             pass
+        for dialog_selector in ('div.TUXModal[role="dialog"]',):
+            try:
+                dialog = page.locator(dialog_selector).first
+                if not dialog.is_visible(timeout=min(timeout, 500)):
+                    continue
+                try:
+                    text = dialog.inner_text(timeout=min(timeout, 500))
+                except Exception:
+                    text = ""
+                if click_candidate(dialog.locator('button.TUXButton--primary').first):
+                    emit(f"TikTok: đã bấm nút chính trong dialog {text[:80]!r}")
+                    return True
+            except Exception:
+                continue
         for selector in (
             'xpath=//div[contains(@class,"TUXModal") and @role="dialog" and @title="Continue to post?"]//button[.//*[normalize-space()="Post now"]]',
             'xpath=//div[contains(@class,"common-modal-confirm-modal") and .//*[normalize-space()="Continue to post?"]]//button[.//*[normalize-space()="Post now"]]',
@@ -2549,14 +2918,9 @@ class UploadHandler:
             'button:has-text("Post now")',
         ):
             try:
-                candidates.append(page.locator(selector).first)
-            except Exception:
-                pass
-        for candidate in candidates:
-            try:
-                candidate.wait_for(state="visible", timeout=3_000)
-                UploadHandler._human_click(page, candidate, timeout=3_000)
-                return True
+                if click_candidate(page.locator(selector).first):
+                    emit("TikTok: đã bấm Post now")
+                    return True
             except Exception:
                 continue
         return False

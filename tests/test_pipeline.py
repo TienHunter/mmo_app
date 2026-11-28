@@ -4,6 +4,7 @@ import tempfile
 import unittest
 import logging
 import time
+import hashlib
 from datetime import datetime, timedelta, timezone
 import json
 import sys
@@ -13,15 +14,28 @@ from pathlib import Path
 from unittest import mock
 from zipfile import ZipFile
 
+from PySide6.QtCore import QPoint, QRect, QSize
+
 from mmo_app.application import Application
 from mmo_app.database import Database
 from mmo_app.desktop import Desktop
+from mmo_app.regions import COUNTRIES, region_display
 from mmo_app.reporting import build_pipeline_report_rows, export_pipeline_report
 from mmo_app import services
 from mmo_app.services import DownloadHandler, GpmLoginClient, ManualAction, PipelineOrchestrator, ProcessHandler, TikTokBrowserOutOfMemory, UploadHandler, YouTubeService
 from mmo_app.settings import DEFAULT_GPM_API_URL, Settings
+from mmo_app.tunnel import QUICK_TUNNEL_URL, CloudflareQuickTunnel
+from mmo_app.updater import (
+    CLOUDFLARED,
+    YT_DLP,
+    BinaryUpdater,
+    UpdateDeferred,
+    UpdateError,
+    parse_sha256sums,
+)
 from mmo_app.ui.pages.channels_page import (
     DEFAULT_COLUMN_WIDTHS, column_widths_from_setting, sort_channel_rows)
+from mmo_app.ui.main_window import clamp_window_geometry
 from mmo_app.ui.services.repository import UIRepository, format_local_time
 from mmo_app.websub import WebSubService
 
@@ -151,6 +165,53 @@ class PipelineDatabaseTests(unittest.TestCase):
                 sys.modules["yt_dlp"] = original_module
 
         self.assertEqual(self.settings.ffmpeg_path, captured_options["ffmpeg_location"])
+
+    def test_download_handler_uses_updater_binary_when_present(self):
+        binary = Path(self.settings.data_dir) / "bin" / "yt-dlp.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"binary")
+        output_path = (
+            Path(self.settings.download_dir) / "UCbin" /
+            "Downloaded [bin0000001].mp4")
+        calls = []
+
+        def fake_run(args, timeout=None):
+            calls.append(list(args))
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"mp4")
+            return services.subprocess.CompletedProcess(
+                args, 0, stdout=f"{output_path}\n", stderr="")
+
+        original_run = DownloadHandler._run_ytdlp_binary
+        original_bell = services.play_notification_bell
+        try:
+            DownloadHandler._run_ytdlp_binary = staticmethod(fake_run)
+            services.play_notification_bell = lambda *_args, **_kwargs: True
+            with self.db.connect() as connection:
+                media_id = connection.execute(
+                    """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                       VALUES ('bin0000001','UCbin','Downloaded',
+                               'https://www.youtube.com/watch?v=bin0000001')"""
+                ).lastrowid
+            DownloadHandler(self.db, self.settings).run(
+                {"media_item_id": media_id})
+        finally:
+            DownloadHandler._run_ytdlp_binary = staticmethod(original_run)
+            services.play_notification_bell = original_bell
+        download_args = calls[-1]
+        self.assertIn("--ignore-config", download_args)
+        self.assertIn("-f", download_args)
+        self.assertIn("--print", download_args)
+        self.assertIn("after_move:filepath", download_args)
+        with self.db.connect() as connection:
+            status = connection.execute(
+                "SELECT status FROM media_items WHERE id=?", (media_id,)
+            ).fetchone()["status"]
+            process_jobs = connection.execute(
+                "SELECT COUNT(*) AS total FROM jobs WHERE kind='process'"
+            ).fetchone()["total"]
+        self.assertEqual("downloaded", status)
+        self.assertEqual(1, process_jobs)
 
     def test_download_propagates_test_payload_to_process_job(self):
         output_path = Path(self.settings.download_dir) / "test-account" / "Downloaded [testjob0001].mp4"
@@ -1850,7 +1911,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         original_upload = UploadHandler._playwright_upload
         try:
             UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: calls.append(("start", profile_id, account_id)) or "http://127.0.0.1:34567"
-            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None: calls.append(("upload", str(path), caption, cdp_url)))
+            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None, **kwargs: calls.append(("upload", str(path), caption, cdp_url)))
             UploadHandler(self.db, self.settings).run(job)
         finally:
             UploadHandler._start_gpm_profile = original_start
@@ -1873,7 +1934,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         original_upload = UploadHandler._playwright_upload
         try:
             UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: calls.append(("start", profile_id, account_id)) or "http://127.0.0.1:45678"
-            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None: calls.append(("upload", str(path), caption, cdp_url)) or (log and log("TikTok: fake upload ok")))
+            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None, **kwargs: calls.append(("upload", str(path), caption, cdp_url)) or (log and log("TikTok: fake upload ok")))
             UploadHandler(self.db, self.settings).manual_upload_file(
                 video,
                 "viral, #review",
@@ -1921,7 +1982,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         original_start = UploadHandler._start_gpm_profile
         try:
             UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
-            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None: None)
+            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None, **kwargs: None)
             UploadHandler(self.db, self.settings).run({"payload": f'{{"task_id": {task_id}}}'})
         finally:
             UploadHandler._playwright_upload = original
@@ -1938,7 +1999,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         original_start = UploadHandler._start_gpm_profile
         try:
             UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
-            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None: None)
+            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None, **kwargs: None)
             UploadHandler(self.db, self.settings).run({"payload": f'{{"task_id": {task_id}}}'})
         finally:
             UploadHandler._playwright_upload = original
@@ -1960,7 +2021,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         original_start = UploadHandler._start_gpm_profile
         try:
             UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
-            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None: None)
+            UploadHandler._playwright_upload = staticmethod(lambda path, caption, cdp_url, log=None, **kwargs: None)
             UploadHandler(self.db, self.settings).run({"payload": f'{{"task_id": {task_id}}}'})
         finally:
             UploadHandler._playwright_upload = original
@@ -2060,10 +2121,268 @@ class PipelineDatabaseTests(unittest.TestCase):
             self.assertTrue(UploadHandler._confirm_tiktok_post_if_needed(page))
         finally:
             UploadHandler._human_click = original_click
-        self.assertIn('TUXModal', page.selectors[0])
-        self.assertIn('Continue to post?', page.selectors[0])
-        self.assertIn('Post now', page.selectors[0])
+        self.assertTrue(any(
+            "Continue to post?" in selector and "Post now" in selector
+            for selector in page.selectors))
         self.assertTrue(page.locator_button.clicked)
+
+    def test_tiktok_confirm_dialog_uses_structural_fallback_for_spanish(self):
+        original_click = UploadHandler._human_click
+        clicked = []
+
+        class Missing:
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                raise RuntimeError("missing")
+
+        class Primary:
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                pass
+
+            def click(self):
+                clicked.append("primary")
+
+        class Dialog:
+            @property
+            def first(self):
+                return self
+
+            def is_visible(self, timeout=None):
+                return True
+
+            def inner_text(self, timeout=None):
+                return "Publicar ahora"
+
+            def locator(self, selector):
+                return Primary()
+
+        class FakePage:
+            def get_by_role(self, role, name):
+                return Missing()
+
+            def locator(self, selector):
+                if selector == 'div.TUXModal[role="dialog"]':
+                    return Dialog()
+                return Missing()
+
+        try:
+            UploadHandler._human_click = staticmethod(
+                lambda page, locator, timeout=10_000: locator.click())
+            self.assertTrue(
+                UploadHandler._confirm_tiktok_post_if_needed(FakePage(), timeout=100))
+        finally:
+            UploadHandler._human_click = original_click
+        self.assertEqual(["primary"], clicked)
+
+    def test_tiktok_confirm_dialog_absent_does_not_click(self):
+        clicked = []
+
+        class Missing:
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                raise RuntimeError("missing")
+
+            def is_visible(self, timeout=None):
+                return False
+
+        class FakePage:
+            def get_by_role(self, role, name):
+                return Missing()
+
+            def locator(self, selector):
+                return Missing()
+
+        self.assertFalse(
+            UploadHandler._confirm_tiktok_post_if_needed(FakePage(), timeout=100))
+        self.assertEqual([], clicked)
+
+    def test_tiktok_publish_result_accepts_success_toast(self):
+        class Alert:
+            @property
+            def first(self):
+                return self
+
+            def inner_text(self, timeout=None):
+                return "Video published successfully"
+
+        class Missing:
+            @property
+            def first(self):
+                return self
+
+            def inner_text(self, timeout=None):
+                raise RuntimeError("missing")
+
+        class FakePage:
+            url = "https://www.tiktok.com/tiktokstudio/content"
+
+            def locator(self, selector):
+                return Alert() if selector == '[role="alert"]' else Missing()
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        UploadHandler._wait_for_tiktok_publish_result(
+            FakePage(), object(), "Demo title (1)\n#tag", None, timeout=1_000)
+
+    def test_tiktok_publish_result_without_signal_becomes_manual_action(self):
+        class Missing:
+            @property
+            def first(self):
+                return self
+
+            def inner_text(self, timeout=None):
+                raise RuntimeError("missing")
+
+        class FakePage:
+            url = "about:blank"
+
+            def locator(self, selector):
+                return Missing()
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        with self.assertRaisesRegex(ManualAction, "chưa xác nhận"):
+            UploadHandler._wait_for_tiktok_publish_result(
+                FakePage(), object(), "Demo title (1)\n#tag", None, timeout=300)
+
+    def test_tiktok_publish_result_raises_on_crash(self):
+        class Body:
+            @property
+            def first(self):
+                return self
+
+            def inner_text(self, timeout=None):
+                return "Aw, Snap! Something went wrong"
+
+        class FakePage:
+            url = "https://www.tiktok.com/tiktokstudio/upload"
+
+            def locator(self, selector):
+                return Body()
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        with self.assertRaises(TikTokBrowserOutOfMemory):
+            UploadHandler._wait_for_tiktok_publish_result(
+                FakePage(), object(), "Demo title (1)\n#tag", None, timeout=1_000)
+
+    def test_tiktok_caption_match_key_skips_ambiguous_fixed_caption(self):
+        self.assertEqual(
+            "Demo title (2)",
+            UploadHandler._post_caption_match_key("Demo title (2)\n#review"),
+        )
+        self.assertEqual(
+            "Caption cố định (2)",
+            UploadHandler._post_caption_match_key("Caption cố định (2)"),
+        )
+        self.assertEqual(
+            "", UploadHandler._post_caption_match_key("Caption\n#tag (2)"))
+
+    def test_tiktok_region_match_is_case_insensitive_and_optional(self):
+        self.assertTrue(UploadHandler._region_matches("", "US"))
+        self.assertTrue(UploadHandler._region_matches("us", "US"))
+        self.assertFalse(UploadHandler._region_matches("MX", "US"))
+
+    def test_tiktok_region_check_fails_closed(self):
+        original = UploadHandler._detect_exit_country
+        try:
+            UploadHandler._detect_exit_country = staticmethod(lambda context, log=None: "")
+            with self.assertRaisesRegex(ManualAction, "không xác định được quốc gia"):
+                UploadHandler._check_tiktok_region(object(), "MX")
+            UploadHandler._detect_exit_country = staticmethod(lambda context, log=None: "US")
+            with self.assertRaisesRegex(ManualAction, "sai region"):
+                UploadHandler._check_tiktok_region(object(), "MX")
+        finally:
+            UploadHandler._detect_exit_country = original
+
+    def test_recent_post_matches_caption_for_duplicate_guard(self):
+        class Item:
+            def __init__(self, text):
+                self.text = text
+
+            def inner_text(self, timeout=None):
+                return self.text
+
+        class Items:
+            def __init__(self, text):
+                self.text = text
+
+            def count(self):
+                return 1
+
+            def nth(self, index):
+                return Item(self.text)
+
+        class FakePage:
+            def __init__(self, text):
+                self.text = text
+
+            def goto(self, *args, **kwargs):
+                pass
+
+            def locator(self, selector):
+                if selector == '[data-e2e="post-item"]':
+                    return Items(self.text)
+                raise RuntimeError("missing")
+
+            def close(self):
+                pass
+
+        class FakeContext:
+            def __init__(self, text):
+                self.text = text
+
+            def new_page(self):
+                return FakePage(self.text)
+
+        self.assertTrue(UploadHandler._recent_post_matches_caption(
+            FakeContext("Demo title (2) #review"), "Demo title (2)\n#review"))
+        self.assertFalse(UploadHandler._recent_post_matches_caption(
+            FakeContext("Another video (2)"), "Demo title (2)\n#review"))
+
+    def test_upload_passes_account_region_and_duplicate_guard(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "INSERT INTO media_items(youtube_video_id,channel_id,title) VALUES ('region00001','UCregion','Region demo')"
+            ).lastrowid
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'rendered','demo.mp4')", (media_id,)
+            ).lastrowid
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,mode,gpm_profile_id,region) VALUES ('TikTok Region','gpm','profile-r','mx')"
+            ).lastrowid
+            task_id = connection.execute(
+                "INSERT INTO upload_tasks(media_item_id,artifact_id,account_id,caption) VALUES (?,?,?,'Caption')",
+                (media_id, artifact_id, account_id),
+            ).lastrowid
+        calls = []
+        original_start = UploadHandler._start_gpm_profile
+        original_upload = UploadHandler._playwright_upload
+        try:
+            UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
+            UploadHandler._playwright_upload = staticmethod(
+                lambda path, caption, cdp_url, log=None, **kwargs: calls.append(kwargs))
+            UploadHandler(self.db, self.settings).run(
+                {"payload": f'{{"task_id": {task_id}}}'})
+        finally:
+            UploadHandler._start_gpm_profile = original_start
+            UploadHandler._playwright_upload = original_upload
+        self.assertEqual("mx", calls[0]["expected_region"])
+        self.assertTrue(calls[0]["check_existing"])
 
     def test_tiktok_upload_can_use_select_video_button_filechooser(self):
         original = UploadHandler._find_tiktok_file_input
@@ -2559,6 +2878,362 @@ class ChannelWidthTests(unittest.TestCase):
             column_widths_from_setting([1, 2]), list(DEFAULT_COLUMN_WIDTHS))
         self.assertEqual(
             column_widths_from_setting("bad"), list(DEFAULT_COLUMN_WIDTHS))
+
+
+class BinaryUpdaterTests(unittest.TestCase):
+    def setUp(self):
+        logging.shutdown()
+        for handler in logging.getLogger().handlers[:]:
+            logging.getLogger().removeHandler(handler)
+        self.temp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.temp.name)
+        self.settings = Settings(
+            data_dir=str(self.data_dir),
+            download_dir=str(self.data_dir / "downloads"),
+            output_dir=str(self.data_dir / "output"),
+        )
+
+    def tearDown(self):
+        logging.shutdown()
+        for handler in logging.getLogger().handlers[:]:
+            logging.getLogger().removeHandler(handler)
+        self.temp.cleanup()
+
+    @staticmethod
+    def _release(data, tag="2026.11.23", asset="yt-dlp.exe",
+                 repo="yt-dlp/yt-dlp", sums=None, digest=True,
+                 checksum_name="SHA2-256SUMS"):
+        url = f"https://github.com/{repo}/releases/download/{tag}/{asset}"
+        assets = [{
+            "name": asset,
+            "browser_download_url": url,
+            "digest": (
+                "sha256:" + hashlib.sha256(data).hexdigest()
+                if digest else ""),
+        }]
+        files = {url: data}
+        if sums is not None:
+            sums_url = (
+                f"https://github.com/{repo}/releases/download/{tag}/"
+                f"{checksum_name}")
+            assets.append({
+                "name": checksum_name,
+                "browser_download_url": sums_url,
+            })
+            files[sums_url] = (
+                sums.encode("utf-8") if isinstance(sums, str) else sums)
+        return {"tag_name": tag, "assets": assets}, files
+
+    class FakeHttp:
+        def __init__(self, release, files, fail=False):
+            self.release = release
+            self.files = files
+            self.fail = fail
+            self.downloads = []
+
+        def get_json(self, url):
+            if self.fail:
+                raise OSError("offline")
+            return self.release
+
+        def get_bytes(self, url):
+            self.downloads.append(url)
+            return self.files[url]
+
+    def test_binary_updater_rejects_bad_sha_and_keeps_old(self):
+        data = b"new-binary"
+        release, files = self._release(
+            data, sums="0" * 64 + "  yt-dlp.exe\n")
+        destination = self.data_dir / "bin" / "yt-dlp.exe"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"old")
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files),
+            verify=lambda path: "2026.11.23")
+        with self.assertRaisesRegex(UpdateError, "SHA-256"):
+            updater.update(YT_DLP)
+        self.assertEqual(b"old", destination.read_bytes())
+        self.assertFalse((destination.parent / "yt-dlp.exe.tmp").exists())
+
+    def test_binary_updater_network_error_keeps_old(self):
+        release, files = self._release(b"new-binary")
+        destination = self.data_dir / "bin" / "yt-dlp.exe"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"old")
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files, fail=True))
+        with self.assertRaises(OSError):
+            updater.update(YT_DLP)
+        self.assertEqual(b"old", destination.read_bytes())
+
+    def test_binary_updater_replaces_atomically_and_records_state(self):
+        data = b"new-binary"
+        release, files = self._release(
+            data, sums=hashlib.sha256(data).hexdigest() + "  yt-dlp.exe\n")
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files),
+            verify=lambda path: "2026.11.23")
+        message = updater.update(YT_DLP)
+        destination = self.data_dir / "bin" / "yt-dlp.exe"
+        self.assertIn("2026.11.23", message)
+        self.assertEqual(data, destination.read_bytes())
+        state = json.loads(
+            (self.data_dir / "bin" / "binaries.json").read_text("utf-8"))
+        self.assertEqual("2026.11.23", state["targets"]["yt-dlp"]["tag"])
+        self.assertFalse((destination.parent / "yt-dlp.exe.tmp").exists())
+        self.assertFalse((destination.parent / "yt-dlp.exe.bak").exists())
+
+    def test_binary_updater_skips_update_while_job_running(self):
+        data = b"new-binary"
+        release, files = self._release(
+            data, sums=hashlib.sha256(data).hexdigest() + "  yt-dlp.exe\n")
+        http = self.FakeHttp(release, files)
+        destination = self.data_dir / "bin" / "yt-dlp.exe"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(b"old")
+        updater = BinaryUpdater(
+            self.data_dir, http=http, verify=lambda path: "2026.11.23")
+        with self.assertRaises(UpdateDeferred):
+            updater.update(YT_DLP, can_update=lambda: False)
+        self.assertEqual([], http.downloads)
+        self.assertEqual(b"old", destination.read_bytes())
+
+    def test_binary_updater_uses_github_digest_for_cloudflared(self):
+        data = b"cloudflared"
+        release, files = self._release(
+            data, asset="cloudflared-windows-amd64.exe",
+            repo="cloudflare/cloudflared", sums=None)
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files),
+            verify=lambda path: "cloudflared version 2026.11.2")
+        updater.update(CLOUDFLARED)
+        destination = self.data_dir / "bin" / "cloudflared.exe"
+        self.assertEqual(data, destination.read_bytes())
+
+    def test_ensure_cloudflared_uses_direct_latest_download(self):
+        data = b"x" * 1_000_001
+        url = (
+            "https://github.com/cloudflare/cloudflared/releases/latest/"
+            "download/cloudflared-windows-amd64.exe")
+        updater = BinaryUpdater(
+            self.data_dir,
+            http=self.FakeHttp({}, {url: data}),
+            verify=lambda path: "cloudflared version 2026.11.2",
+            verify_signature=lambda path: None,
+        )
+        destination = updater.ensure(CLOUDFLARED)
+        self.assertEqual(data, destination.read_bytes())
+        state = json.loads(
+            (self.data_dir / "bin" / "binaries.json").read_text("utf-8"))
+        self.assertEqual("2026.11.2", state["targets"]["cloudflared"]["tag"])
+
+    def test_binary_updater_does_not_downgrade(self):
+        first = b"newer"
+        release, files = self._release(
+            first, tag="2027.01.01",
+            sums=hashlib.sha256(first).hexdigest() + "  yt-dlp.exe\n")
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files),
+            verify=lambda path: "2027.01.01")
+        updater.update(YT_DLP)
+        older = b"older"
+        release, files = self._release(
+            older, tag="2026.11.23",
+            sums=hashlib.sha256(older).hexdigest() + "  yt-dlp.exe\n")
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp(release, files),
+            verify=lambda path: "2026.11.23")
+        message = updater.update(YT_DLP)
+        self.assertIn("bỏ qua", message)
+        self.assertEqual(first, (self.data_dir / "bin" / "yt-dlp.exe").read_bytes())
+
+    def test_binary_updater_daily_check(self):
+        updater = BinaryUpdater(
+            self.data_dir, http=self.FakeHttp({}, {}), today=lambda: "2026-11-28")
+        self.assertTrue(updater.should_check_today())
+        updater.mark_checked()
+        self.assertFalse(updater.should_check_today())
+
+    def test_binary_updater_available_version_without_download(self):
+        data = b"binary"
+        release, files = self._release(data)
+        http = self.FakeHttp(release, files)
+        updater = BinaryUpdater(self.data_dir, http=http)
+        self.assertEqual("2026.11.23", updater.available_version(YT_DLP))
+        self.assertEqual([], http.downloads)
+        destination = self.data_dir / "bin" / "yt-dlp.exe"
+        destination.parent.mkdir(parents=True)
+        destination.write_bytes(data)
+        updater.mark_checked()
+        state = json.loads(
+            (self.data_dir / "bin" / "binaries.json").read_text("utf-8"))
+        state.setdefault("targets", {})["yt-dlp"] = {"tag": "2026.11.23"}
+        (self.data_dir / "bin" / "binaries.json").write_text(
+            json.dumps(state), encoding="utf-8")
+        self.assertIsNone(updater.available_version(YT_DLP))
+
+    def test_binary_updater_version_info_reports_installed_and_latest(self):
+        data = b"binary"
+        release, files = self._release(data)
+        http = self.FakeHttp(release, files)
+        updater = BinaryUpdater(
+            self.data_dir, http=http, verify=lambda path: "2026.11.23")
+        info = updater.version_info(YT_DLP)
+        self.assertEqual("", info["installed"])
+        self.assertEqual("2026.11.23", info["latest"])
+        self.assertTrue(info["update_available"])
+        self.assertEqual([], http.downloads)
+        updater.update(YT_DLP)
+        info = updater.version_info(YT_DLP)
+        self.assertEqual("2026.11.23", info["installed"])
+        self.assertFalse(info["update_available"])
+
+    def test_application_update_modes_are_per_binary(self):
+        app = Application(self.settings)
+        app.settings.ytdlp_update_mode = "auto"
+        app.settings.cloudflared_update_mode = "check"
+        try:
+            targets = app._update_targets()
+        finally:
+            app.shutdown()
+        self.assertEqual(["yt-dlp", "cloudflared"],
+                         [target.name for target in targets])
+        self.assertEqual("auto", app._update_mode(YT_DLP))
+        self.assertEqual("check", app._update_mode(CLOUDFLARED))
+
+    def test_application_manual_version_check_queues_update(self):
+        app = Application(self.settings)
+        calls = []
+        data_dir = self.data_dir
+
+        class FakeUpdater:
+            def version_info(self, target):
+                calls.append(("version_info", target.name))
+                return {
+                    "installed": "2026.11.22",
+                    "latest": "2026.11.23",
+                    "update_available": True,
+                }
+
+            def binary_path(self, target):
+                return data_dir / "bin" / target.filename
+
+            def update(self, target, can_update=None):
+                raise AssertionError("manual check must not install")
+
+        app.updater = FakeUpdater()
+        try:
+            results = app.check_binary_versions_now()
+        finally:
+            app.shutdown()
+        self.assertEqual("2026.11.23", results[0]["latest"])
+        self.assertTrue(results[0]["update_available"])
+        self.assertEqual(["yt-dlp 2026.11.23"],
+                         app.pending_binary_update_labels())
+        self.assertEqual([("version_info", "yt-dlp")], calls)
+
+    def test_application_check_mode_notifies_and_installs_on_request(self):
+        app = Application(self.settings)
+        app.settings.ytdlp_update_mode = "check"
+        calls = []
+
+        class FakeUpdater:
+            def should_check_today(self):
+                calls.append("should_check")
+                return True
+
+            def mark_checked(self):
+                calls.append("marked")
+
+            def available_version(self, target):
+                calls.append(("check", target.name))
+                return "2026.11.23"
+
+            def update(self, target, can_update=None):
+                calls.append(("update", target.name))
+                return f"{target.name}: đã cập nhật 2026.11.23"
+
+        app.updater = FakeUpdater()
+        try:
+            app._prepare_binaries_before_start()
+            self.assertEqual(["yt-dlp 2026.11.23"],
+                             app.pending_binary_update_labels())
+            self.assertNotIn(("update", "yt-dlp"), calls)
+            ok, message = app.install_pending_binary_updates()
+        finally:
+            app.shutdown()
+        self.assertTrue(ok)
+        self.assertIn(("update", "yt-dlp"), calls)
+        self.assertIn("đã cập nhật", message)
+        self.assertEqual([], app.pending_binary_update_labels())
+
+    def test_parse_sha256sums(self):
+        digest = "a" * 64
+        self.assertEqual(
+            digest,
+            parse_sha256sums(f"{digest} *yt-dlp.exe\n", "yt-dlp.exe"))
+        self.assertEqual("", parse_sha256sums("bad line", "yt-dlp.exe"))
+
+    def test_download_handler_prefers_managed_ytdlp_binary(self):
+        binary = self.data_dir / "bin" / "yt-dlp.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"binary")
+        self.assertEqual(str(binary), DownloadHandler.yt_dlp_binary(self.settings))
+
+    def test_quick_tunnel_domain_overrides_public_domain(self):
+        self.settings.public_domain = "https://fixed.example.com"
+        self.assertEqual(
+            "https://fixed.example.com", self.settings.websub_public_domain)
+        self.settings.cloudflare_quick_tunnel = True
+        self.assertEqual("", self.settings.websub_public_domain)
+        self.settings.quick_tunnel_url = "https://demo.trycloudflare.com/"
+        self.assertEqual(
+            "https://demo.trycloudflare.com",
+            self.settings.websub_public_domain)
+
+    def test_quick_tunnel_url_parser_and_binary_path(self):
+        line = "INF |  https://demo-words.trycloudflare.com  |"
+        self.assertEqual(
+            "https://demo-words.trycloudflare.com",
+            QUICK_TUNNEL_URL.search(line).group(0))
+        binary = self.data_dir / "bin" / "cloudflared.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"binary")
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir))
+        self.assertEqual(binary, tunnel.binary_path())
+
+
+class WindowGeometryTests(unittest.TestCase):
+    def test_oversized_offscreen_window_is_clamped(self):
+        size, position = clamp_window_geometry(
+            QSize(2000, 1200), QPoint(0, 0), QRect(0, 0, 1920, 1040))
+        self.assertEqual(QSize(1904, 1024), size)
+        self.assertEqual(QPoint(8, 8), position)
+
+    def test_saved_negative_position_is_clamped(self):
+        size, position = clamp_window_geometry(
+            QSize(1200, 800), QPoint(-200, -100), QRect(0, 0, 1920, 1040))
+        self.assertEqual(QSize(1200, 800), size)
+        self.assertEqual(QPoint(8, 8), position)
+
+    def test_window_is_centered_without_saved_position(self):
+        _size, position = clamp_window_geometry(
+            QSize(1000, 700), None, QRect(0, 0, 1920, 1040))
+        self.assertEqual(QPoint(460, 170), position)
+
+
+class RegionDataTests(unittest.TestCase):
+    def test_country_codes_are_unique_iso2(self):
+        codes = [code for code, _name in COUNTRIES]
+        self.assertEqual(249, len(codes))
+        self.assertEqual(len(codes), len(set(codes)))
+        self.assertTrue(all(len(code) == 2 and code.isupper() for code in codes))
+        for expected in ("US", "MX", "VN", "GB", "JP"):
+            self.assertIn(expected, codes)
+
+    def test_region_display_contains_code_and_name(self):
+        self.assertEqual("MX — Mexico", region_display("MX", "Mexico"))
 
 
 if __name__ == "__main__": unittest.main()

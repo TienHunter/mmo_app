@@ -1,6 +1,6 @@
 # Trạng thái dự án — bàn giao cho phiên chat mới
 
-Cập nhật: 2026-11-26
+Cập nhật: 2026-11-28
 
 Đọc file này trước khi sửa code. Nó ghi trạng thái thực tế, các quyết định đã
 chốt, chỗ đang dở và cách kiểm tra. Tài liệu liên quan:
@@ -46,6 +46,8 @@ Dữ liệu runtime trên máy này:
 - DB: `%LOCALAPPDATA%\MMOApp\mmo_app.db`
 - Settings: `%LOCALAPPDATA%\MMOApp\settings.json`
 - Log file: `%LOCALAPPDATA%\MMOApp\logs\mmo_app.log`
+- Binary tự cập nhật: `%LOCALAPPDATA%\MMOApp\bin\yt-dlp.exe`,
+  `cloudflared.exe`, metadata `binaries.json`.
 
 Snapshot cấu hình đang dùng (có thể đã đổi sau này):
 
@@ -67,6 +69,38 @@ WebSub phát hiện video
   → UploadHandler: mở GPM profile, Playwright đăng TikTok
 ```
 
+- **Upload TikTok** (`UploadHandler`):
+  - Trước khi upload, đọc tối đa 10 post gần nhất ở `tiktokstudio/content`; nếu
+    caption khớp title + `(N)` thì coi như đã đăng, không upload lại. Caption
+    fixed nhiều dòng chỉ có `(N)` ở cuối bị bỏ qua kiểm tra để tránh false
+    positive; không đọc được danh sách thì vẫn upload và ghi cảnh báo.
+  - Nếu tài khoản có `region`, đọc exit IP qua `ipwho.is` rồi `api.country.is`,
+    lệch hoặc không xác định được thì `ManualAction` (fail-closed).
+  - Dialog xác nhận đăng được nhận theo regex đa ngữ và fallback cấu trúc
+    `div.TUXModal[role="dialog"]` + `button.TUXButton--primary`; handler chạy
+    trong vòng poll, có bấm lại nút Post một lần nếu cần.
+  - Chỉ `completed` khi URL rời `/upload` và có toast/modal thành công hoặc
+    caption xuất hiện trong danh sách post. Hết thời gian thì `ManualAction`,
+    không tự đăng lại; `about:blank`/page crash không bao giờ là thành công.
+  - Ô caption ưu tiên `.public-DraftEditor-content`; hashtag không thấy popup
+    gợi ý thì log đúng là "không thấy popup", không báo đã chọn.
+
+- **Download** (`DownloadHandler`): nếu có `bin/yt-dlp.exe` (bản updater tải)
+  hoặc `tools/yt-dlp/yt-dlp.exe` thì chạy binary qua `run_tracked` (Kill job
+  ngắt được), fallback `import yt_dlp`. Binary dùng `--js-runtimes` như cũ.
+- **Tự cập nhật binary** (`updater.py`, mặc định tắt): mỗi binary có mode riêng
+  `off` / `check` / `auto` (`ytdlp_update_mode`, `cloudflared_update_mode`).
+  `auto` tải/cài; `check` dùng `available_version()` rồi hiện nút **Cập nhật**
+  riêng ở status bar, không tự cài. Mỗi dòng trong Cài đặt có nút **Kiểm tra**
+  dùng `version_info()` để so version đã cài với latest và hiện **Cập nhật
+  ngay** nếu lệch. Kiểm tra GitHub release tối đa 1 lần/ngày; chỉ repo
+  `yt-dlp/yt-dlp` và `cloudflare/cloudflared`; tải `.tmp`, verify SHA-256
+  (SHA2-256SUMS hoặc digest GitHub), chạy `--version`, rồi `os.replace`; lỗi
+  giữ bản cũ. Riêng cloudflared khi chưa có binary (quick tunnel) tải thẳng
+  `releases/latest/download` và verify chữ ký Authenticode Cloudflare. Không
+  thay binary khi có job `leased`; auto update không thay cloudflared khi
+  tunnel đang chạy, còn nút Cập nhật thủ công sẽ dừng/khởi động lại tunnel.
+
 Job nằm trong bảng `jobs`, trạng thái `queued/leased/retry_wait/completed/
 failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
@@ -77,12 +111,13 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
   ký/Hoạt động); sau đó kill tiến trình con đang chạy (`run_tracked`
   bọc Popen; hiện áp cho 3 lệnh ffmpeg encode của ProcessHandler). Worker nhận
   `JobKilled`, không ghi đè trạng thái; `complete()/fail()/manual_action()` chỉ
-  đổi job đang `leased`. Giới hạn: download yt-dlp và upload Playwright chạy
-  trong tiến trình app nên chỉ được đánh dấu dừng, không ngắt ngay.
+  đổi job đang `leased`. Giới hạn: download yt-dlp bản module Python và upload
+  Playwright chạy trong tiến trình app nên chỉ được đánh dấu dừng, không ngắt
+  ngay; bản binary `bin/yt-dlp.exe` thì Kill job ngắt được.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 8`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 10`, migration tự chạy trong `Database.migrate()`.
 
 Các cột quan trọng:
 
@@ -93,7 +128,7 @@ Các cột quan trọng:
   - caption: `caption_mode` (`''` = theo global, `fixed`, `ai`), `caption_text`
     (legacy), `hashtags`
   - đăng bài: `publish_enabled`, `daily_limit`, `posts_today`, `counter_date`,
-    `active`, `gpm_profile_id`
+    `active`, `gpm_profile_id`, `region` (ISO-2, `''` = bỏ qua guard region)
   - AI riêng: `ai_api_url`, `ai_api_key`, `ai_model`, `ai_system_prompt` (legacy,
     fallback khi Settings trống)
 - `media_items`: `caption` lưu caption gốc sinh ra ở bước process (AI/fixed,
@@ -161,6 +196,10 @@ default từ `Settings`; global còn là default/fallback. Caption cố định 
 cấu hình chung ở Settings; tài khoản chỉ chọn nguồn caption và hashtag.
 
 - `active = 1`: dùng account cho route, cắt video và đăng.
+- `region`: mã ISO-2 (ví dụ `US`, `MX`, `VN`); trống thì bỏ qua kiểm tra. Khi có
+  giá trị, upload chỉ chạy nếu exit IP của GPM profile đúng quốc gia này.
+  Dialog tài khoản dùng combobox search theo mã/tên (danh sách ISO-2 trong
+  `mmo_app/regions.py`); gõ mã 2 ký tự cũng được.
 - Card tài khoản có nút **Nhân bản**: copy toàn bộ cấu hình sang tài khoản mới,
   tạo ở trạng thái tạm dừng để nhập profile mới rồi bật. Dialog Thêm/Nhân bản tự
   sinh **GPM Profile ID** dạng `uuid4` khi ô trống; sửa tài khoản giữ ID đã lưu.
@@ -285,6 +324,9 @@ chung khóa này.
   - Trang Nhật ký **không auto refresh**; có nút **Làm mới**, giữ trang hiện tại.
     Chỉ reset về trang 1 khi đổi search hoặc mức độ. Panel **Hoạt động** vẫn
     refresh 1 giây.
+- Kích thước/vị trí cửa sổ lưu ở QSettings `ui/size`, `ui/position`; khi mở lại
+  được kẹp vào vùng màn hình khả dụng (chừa 8px viền), không còn tràn ra ngoài
+  hoặc mở lệch khỏi màn hình. Cửa sổ đóng khi đang maximize lưu `normalGeometry`.
 - Chuột không đổi giá trị `QSpinBox/QDoubleSpinBox/QComboBox` (wheel guard
   trong `main_window.run`).
 - Cài đặt → File cookie YouTube: chọn file Netscape `.txt`; nếu có file thì
@@ -293,6 +335,14 @@ chung khóa này.
 - Cài đặt → **Chất lượng tải video**: `best` (mọi độ phân giải, file lớn nhất),
   `av1_1080` (AV1 1080p, nhỏ nhất), `h264_1080` (H.264 1080p, tương thích),
   `av1_720` (AV1 720p, nhẹ nhất). Đầu ra cuối vẫn 1080×1920.
+- Cài đặt → **Tự chạy Cloudflare quick tunnel**: bật để app tự tải cloudflared,
+  chạy tunnel và dùng URL cho WebSub; không cần nhập domain. Mặc định tắt.
+- Cài đặt → **Cập nhật yt-dlp / Cập nhật cloudflared**: mỗi binary chọn riêng
+  Tắt / Chỉ kiểm tra và báo / Tự tải và cài, mặc định tắt. Chế độ kiểm tra hiện
+  nút **Cập nhật** riêng từng binary ở thanh trạng thái. Mỗi dòng có nút
+  **Kiểm tra** hiện version hiện tại + mới nhất và **Cập nhật ngay** nếu lệch.
+  Kiểm tra tối đa 1 lần/ngày; không cài khi job đang chạy. Nút Cập nhật khi
+  cloudflared đang chạy sẽ dừng quick tunnel, cài rồi bật lại và resubscribe.
 - Kênh theo dõi: nút Sửa/Tạm dừng/Xóa nằm ở cột cuối **cùng bảng**; Làm mới
   cạnh Thêm kênh. Thêm/bật lại kênh tự gọi refresh WebSub subscription ngay.
   Bấm tiêu đề cột để sắp xếp toàn bộ danh sách (không chỉ trang hiện tại); cột
@@ -316,7 +366,15 @@ chung khóa này.
 
 - WebSub là **cách duy nhất** phát hiện video mới; không còn RSS fallback.
 - WebSub server mặc định `127.0.0.1:8000`, callback `/webhook`.
-- Cloudflare Tunnel trỏ `http://127.0.0.1:8000`; domain public bắt buộc trong Cài đặt.
+- Domain public lấy từ `settings.websub_public_domain`: domain cố định trong Cài
+  đặt, hoặc URL Cloudflare quick tunnel khi bật `cloudflare_quick_tunnel`.
+- Quick tunnel (tùy chọn, mặc định tắt): khi bấm Bắt đầu app tự tải
+  `cloudflared.exe` nếu thiếu, chạy `cloudflared tunnel --url
+  http://127.0.0.1:<port> --no-autoupdate`, đọc URL `*.trycloudflare.com` và
+  dùng làm callback WebSub. URL đổi mỗi lần Bắt đầu; tunnel dừng khi Tạm dừng/tắt
+  app. Tunnel chết ngoài ý muốn thì app ghi lỗi và xóa URL, cần Dừng → Bắt đầu.
+- Vẫn có thể dùng Cloudflare Tunnel cố định trỏ `http://127.0.0.1:8000` và nhập
+  domain trong Cài đặt như cũ.
 - WebSub push chỉ ảnh hưởng độ trễ phát hiện video, không ảnh hưởng tốc độ tải.
 - Một luồng `websub-scheduler` renew subscription theo `websub_renew_interval_seconds`
   (mặc định 3600s); lần renew đầu sau mỗi lần Bắt đầu dùng `force=True`.
@@ -332,7 +390,9 @@ chung khóa này.
 ```text
 mmo_app/
   services.py              # download/process/upload/GPM/WebSub pipeline
-  application.py           # vòng đời app, WebSub refresh
+  updater.py               # tải/verify/thay yt-dlp.exe, cloudflared.exe
+  tunnel.py                # Cloudflare quick tunnel cho WebSub
+  application.py           # vòng đời app, WebSub refresh, binary updater
   database.py, schema.sql  # DB + migration
   settings.py              # Settings + defaults
   websub.py                # HTTP callback, subscribe/renew
@@ -344,7 +404,7 @@ mmo_app/
     services/repository.py # SQL cho UI, format UTC+7, pipeline_activity/ETA
     theme/tokens.py        # QSS light/dark
 CLAUDE.md                  # hướng dẫn ngắn tự nạp mỗi phiên
-tests/test_pipeline.py     # 90 tests
+tests/test_pipeline.py     # 134 tests
 ```
 
 `mmo_app/ui/` đã commit trong `f243dcc` trên nhánh
@@ -354,8 +414,9 @@ file sửa chưa commit (CUDA, caption global, download quality, cookie, UI tabl
 
 ## 12. Việc còn dở / rủi ro
 
-1. **Selector TikTok** đang bám text; cần chuyển `data-e2e`/`data-testid`/class TUX
-   trước, text làm fallback. Xem `NOTES_SELECTOR_LOCALIZATION.md`.
+1. **Selector TikTok** phần upload đã ưu tiên `data-e2e`/cấu trúc; các selector
+   còn bám text (chọn video, nút Post, vài fallback) vẫn cần rà tiếp. Xem
+   `NOTES_SELECTOR_LOCALIZATION.md`.
 2. `mmo_app/desktop.py` là UI Tkinter cũ, còn field CDP; không dùng. Cân nhắc xóa.
 3. `HUONG_DAN_SU_DUNG.md`, `FLOW_UPLOAD_TIKTOK.md`,
    `LUONG_HOAT_DONG_CONG_NGHE_DEV.md`, `README.md` còn mô tả RSS/CDP; chưa cập
@@ -396,6 +457,17 @@ file sửa chưa commit (CUDA, caption global, download quality, cookie, UI tabl
     không tính job có lease đã hết hạn là "Đang chạy" (hiện "Đang chờ"). Tắt/mở
     lại app không còn job kẹt `leased` vĩnh viễn; luôn kiểm tra/kill
     `ffmpeg.exe` mồ côi trước khi chạy lại job đang dở.
+20. `upload_tasks.scheduled_at` chưa được pipeline hay UI dùng; chưa hỗ trợ đặt
+    lịch native TikTok (quyết định 2026-11-28: chỉ giữ cột, không làm tính năng).
+21. Quick tunnel dùng URL `*.trycloudflare.com` ngẫu nhiên, đổi mỗi lần Bắt đầu;
+    tunnel chết ngoài ý muốn không tự restart, phải Dừng → Bắt đầu. Không dùng
+    quick tunnel cho production cần URL ổn định; dùng domain/Cloudflare Tunnel
+    cố định khi cần.
+22. Auto-update binary mặc định tắt; kiểm tra GitHub tối đa 1 lần/ngày
+    (unauthenticated API 60 request/giờ). Cloudflared chỉ được thay khi tunnel
+    không chạy, nên app chạy dài ngày cần Dừng/Bắt đầu để áp bản mới.
+23. Khi bật quick tunnel, lần Bắt đầu đầu tiên có thể tải cloudflared (~vài chục
+    MB) nên chậm hơn; lỗi mạng làm Start thất bại với thông báo rõ.
 
 ## 13. Quyết định không nên phá
 
@@ -418,7 +490,7 @@ file sửa chưa commit (CUDA, caption global, download quality, cookie, UI tabl
 
 1. Đọc `CLAUDE.md` + file này + 3 file `NOTES_*`/`SPEC_*`.
 2. `git status` để biết phần chưa commit; nhánh hiện tại `feat/pyside6-pipeline`.
-3. Chạy `unittest discover -s tests -v`; kỳ vọng **90 tests OK** trở lên.
+3. Chạy `unittest discover -s tests -v`; kỳ vọng **134 tests OK** trở lên.
 4. Nếu sửa pipeline, kiểm tra cả job download/process/upload và test video.
 5. Nếu sửa UI bảng, giữ chọn/copy một phần chữ, kéo cột, xen kẽ, phân trang
    100 dòng/trang, line lưới.

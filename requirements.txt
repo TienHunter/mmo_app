@@ -1,6 +1,7 @@
 Pillow>=11,<12
 pystray>=0.19,<1
 # 2026.11.23 fixes node n-challenge crash caused by YouTube player b485e332.
+# Runtime can use the updater-managed bin/yt-dlp.exe; this module is the fallback.
 yt-dlp[default]>=2026.11.23
 playwright>=1.45,<2
 # Qt Widgets + core runtime only; WebEngine/PDF add-ons are not needed by MMO App.

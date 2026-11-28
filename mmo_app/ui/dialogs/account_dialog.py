@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import uuid
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -20,6 +22,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from ...regions import COUNTRIES, region_display
 
 
 class AccountDialog(QDialog):
@@ -72,6 +76,27 @@ class AccountDialog(QDialog):
         self.gpm_profile_id = QLineEdit()
         self.gpm_profile_id.setPlaceholderText("ID profile trong GPM Login")
         account_form.addRow("GPM Profile ID", self.gpm_profile_id)
+
+        self.region = QComboBox()
+        self.region.setEditable(True)
+        self.region.setInsertPolicy(QComboBox.NoInsert)
+        self.region.setMaxVisibleItems(12)
+        self.region.addItem("Bỏ qua kiểm tra region", "")
+        for code, name in COUNTRIES:
+            self.region.addItem(region_display(code, name), code)
+        completer = QCompleter(self.region.model(), self.region)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.region.setCompleter(completer)
+        if self.region.lineEdit():
+            self.region.lineEdit().setPlaceholderText(
+                "Tìm theo mã hoặc tên quốc gia")
+        self.region.setToolTip(
+            "Chặn đăng nếu exit IP của GPM profile không đúng quốc gia này. "
+            "Gõ mã (US, MX, VN…) hoặc tên để lọc; chọn dòng trống để bỏ qua. "
+            "Proxy/locale vẫn cấu hình trong GPM Login.")
+        account_form.addRow("Region exit IP", self.region)
 
         self.hashtags = QLineEdit()
         self.hashtags.setPlaceholderText("#review #viral")
@@ -165,6 +190,12 @@ class AccountDialog(QDialog):
         if account:
             self.name.setText(account.get("name") or "")
             self.gpm_profile_id.setText(account.get("gpm_profile_id") or "")
+            region = str(account.get("region") or "").upper()
+            region_index = self.region.findData(region) if region else 0
+            if region_index >= 0:
+                self.region.setCurrentIndex(region_index)
+            else:
+                self.region.setEditText(region)
             self.hashtags.setText(account.get("hashtags") or "")
             self.daily_limit.setValue(int(account.get("daily_limit") or 0))
             self.speed.setValue(float(account.get("speed") or 1.0))
@@ -224,7 +255,29 @@ class AccountDialog(QDialog):
         if not self.gpm_profile_id.text().strip():
             self.gpm_profile_id.setFocus()
             return
+        region = self._region_code()
+        if region is None:
+            self.region.setFocus()
+            return
         self.accept()
+
+    def _region_code(self) -> str | None:
+        text = self.region.currentText().strip()
+        if not text:
+            return ""
+        index = self.region.findText(text, Qt.MatchFixedString)
+        if index >= 0:
+            return str(self.region.itemData(index) or "")
+        if len(text) == 2 and text.isalpha():
+            return text.upper()
+        needle = text.casefold()
+        matches = [
+            index for index in range(self.region.count())
+            if needle in self.region.itemText(index).casefold()
+        ]
+        if len(matches) == 1:
+            return str(self.region.itemData(matches[0]) or "")
+        return None
 
     def values(self) -> dict:
         return {
@@ -232,6 +285,7 @@ class AccountDialog(QDialog):
             "mode": "gpm",
             "endpoint": "",
             "gpm_profile_id": self.gpm_profile_id.text().strip(),
+            "region": self._region_code() or "",
             "hashtags": self.hashtags.text().strip(),
             "daily_limit": self.daily_limit.value(),
             "speed": self.speed.value(),

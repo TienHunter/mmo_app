@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 class Database:
@@ -54,6 +54,7 @@ class Database:
                 "mode": "TEXT NOT NULL DEFAULT 'cdp'",
                 "endpoint": "TEXT",
                 "gpm_profile_id": "TEXT",
+                "region": "TEXT NOT NULL DEFAULT ''",
                 "active": "INTEGER NOT NULL DEFAULT 1",
                 "daily_limit": "INTEGER NOT NULL DEFAULT 3",
                 "posts_today": "INTEGER NOT NULL DEFAULT 0",
