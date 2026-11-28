@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QCollator, QSettings, Qt
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -20,11 +20,62 @@ from ..dialogs import ChannelDialog
 from ..services.repository import UIRepository
 
 
+ACTIONS_COLUMN = 5
+DEFAULT_COLUMN_WIDTHS = (190, 240, 140, 150, 100, 220)
+
+
+def column_widths_from_setting(raw) -> list[int]:
+    """Restore saved widths, falling back to defaults on missing/invalid data."""
+    try:
+        widths = [int(value) for value in raw]
+    except (TypeError, ValueError):
+        return list(DEFAULT_COLUMN_WIDTHS)
+    if len(widths) != len(DEFAULT_COLUMN_WIDTHS) or min(widths) <= 0:
+        return list(DEFAULT_COLUMN_WIDTHS)
+    return widths
+
+
+def _processing_label(channel: dict) -> str:
+    if not channel["account_name"]:
+        return "Chưa gán"
+    speed = float(channel.get("account_speed") or 1.0)
+    zoom_width = channel.get("account_zoom_width") or 100
+    zoom_height = channel.get("account_zoom_height") or 100
+    return f"{speed:g}x · {zoom_width}×{zoom_height}%"
+
+
+def _channel_sort_text(channel: dict, column: int) -> str:
+    if column == 0:
+        return channel["title"] or channel["channel_id"]
+    if column == 1:
+        return channel["source_url"] or ""
+    if column == 2:
+        return channel["account_name"] or "Chưa gán"
+    if column == 3:
+        return _processing_label(channel)
+    if column == 4:
+        return "Đang theo dõi" if channel["active"] else "Đã tạm dừng"
+    return ""
+
+
+def sort_channel_rows(rows: list[dict], column: int, descending: bool) -> list[dict]:
+    """Sort the whole channel list by a column, before pagination."""
+    collator = QCollator()
+    collator.setNumericMode(True)
+    return sorted(
+        rows,
+        key=lambda row: collator.sortKey(_channel_sort_text(row, column)),
+        reverse=descending,
+    )
+
+
 class ChannelsPage(QWidget):
     def __init__(self, application: Application):
         super().__init__()
         self.application = application
         self.repository = UIRepository(application.database)
+        self._preferences = QSettings("MMOApp", "MMOApp")
+        self._sort_column, self._sort_order = self._load_sort()
         self._build()
         self.refresh()
 
@@ -55,7 +106,7 @@ class ChannelsPage(QWidget):
         header_layout.addWidget(add)
         layout.addWidget(header)
 
-        self.table = CopyableTable(0, 6)
+        self.table = CopyableTable(0, ACTIONS_COLUMN + 1)
         self.table.setHorizontalHeaderLabels([
             "Kênh", "Link", "Tài khoản TikTok", "Cấu hình xử lý",
             "Theo dõi", "Thao tác",
@@ -64,12 +115,56 @@ class ChannelsPage(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(False)
-        for index, width in enumerate((190, 240, 140, 150, 100, 220)):
+        for index, width in enumerate(self._load_widths()):
             self.table.setColumnWidth(index, width)
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(True)
+        header.setSortIndicator(self._sort_column, self._sort_order)
+        header.sectionClicked.connect(self._sort_by_column)
+        header.sectionResized.connect(self._save_widths)
         layout.addWidget(self.table, 1)
         self.pager = TablePager()
         self.pager.page_changed.connect(self._render_page)
         layout.addWidget(self.pager)
+
+    def _load_sort(self) -> tuple[int, Qt.SortOrder]:
+        try:
+            column, descending = str(
+                self._preferences.value("ui/channels_sort", "0:0")).split(":")
+            return (
+                max(0, min(ACTIONS_COLUMN - 1, int(column))),
+                Qt.DescendingOrder if int(descending) else Qt.AscendingOrder,
+            )
+        except ValueError:
+            return 0, Qt.AscendingOrder
+
+    def _load_widths(self) -> list[int]:
+        return column_widths_from_setting(
+            self._preferences.value("ui/channels_widths", []))
+
+    def _save_widths(self, *_args) -> None:
+        header = self.table.horizontalHeader()
+        self._preferences.setValue(
+            "ui/channels_widths",
+            [header.sectionSize(index) for index in range(ACTIONS_COLUMN + 1)])
+
+    def _sort_by_column(self, column: int) -> None:
+        if column >= ACTIONS_COLUMN:
+            return
+        if column == self._sort_column:
+            self._sort_order = (
+                Qt.AscendingOrder if self._sort_order == Qt.DescendingOrder
+                else Qt.DescendingOrder)
+        else:
+            self._sort_column = column
+            self._sort_order = Qt.AscendingOrder
+        self.table.horizontalHeader().setSortIndicator(
+            self._sort_column, self._sort_order)
+        self._preferences.setValue(
+            "ui/channels_sort",
+            f"{self._sort_column}:{1 if self._sort_order == Qt.DescendingOrder else 0}")
+        self.pager.reset()
+        self._render_page()
 
     def refresh(self) -> None:
         self._all_rows = self.repository.list_channels()
@@ -79,7 +174,10 @@ class ChannelsPage(QWidget):
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)
-        for channel in self.pager.page_rows(getattr(self, "_all_rows", [])):
+        rows = sort_channel_rows(
+            getattr(self, "_all_rows", []), self._sort_column,
+            self._sort_order == Qt.DescendingOrder)
+        for channel in self.pager.page_rows(rows):
             row = self.table.rowCount()
             self.table.insertRow(row)
             name_item = QTableWidgetItem(channel["title"] or channel["channel_id"])
@@ -88,14 +186,7 @@ class ChannelsPage(QWidget):
             self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(channel["source_url"] or ""))
             self.table.setItem(row, 2, QTableWidgetItem(channel["account_name"] or "Chưa gán"))
-            speed = float(channel.get("account_speed") or 1.0)
-            zoom_width = channel.get("account_zoom_width") or 100
-            zoom_height = channel.get("account_zoom_height") or 100
-            processing = (
-                f"{speed:g}x · {zoom_width}×{zoom_height}%"
-                if channel["account_name"] else "Chưa gán"
-            )
-            self.table.setItem(row, 3, QTableWidgetItem(processing))
+            self.table.setItem(row, 3, QTableWidgetItem(_processing_label(channel)))
             self.table.setItem(row, 4, QTableWidgetItem("Đang theo dõi" if active else "Đã tạm dừng"))
             actions = QWidget()
             actions_layout = QHBoxLayout(actions)

@@ -1,6 +1,6 @@
 # Trạng thái dự án — bàn giao cho phiên chat mới
 
-Cập nhật: 2026-11-15
+Cập nhật: 2026-11-26
 
 Đọc file này trước khi sửa code. Nó ghi trạng thái thực tế, các quyết định đã
 chốt, chỗ đang dở và cách kiểm tra. Tài liệu liên quan:
@@ -295,6 +295,10 @@ chung khóa này.
   `av1_720` (AV1 720p, nhẹ nhất). Đầu ra cuối vẫn 1080×1920.
 - Kênh theo dõi: nút Sửa/Tạm dừng/Xóa nằm ở cột cuối **cùng bảng**; Làm mới
   cạnh Thêm kênh. Thêm/bật lại kênh tự gọi refresh WebSub subscription ngay.
+  Bấm tiêu đề cột để sắp xếp toàn bộ danh sách (không chỉ trang hiện tại); cột
+  Thao tác không sắp xếp. Cột và chiều sắp xếp lưu trong QSettings
+  `ui/channels_sort` nên mở lại app vẫn giữ nguyên. Độ rộng cột cũng được lưu
+  (`ui/channels_widths`) và khôi phục khi mở app.
 - Log job có chi tiết:
   - `Bắt đầu tải video: {title} | Tài khoản TikTok: {account} | Kênh: {channel}`
   - `Bắt đầu xử lý video: ... | Tài khoản TikTok: ... | Kênh: ...`

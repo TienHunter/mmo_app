@@ -20,6 +20,8 @@ from mmo_app.reporting import build_pipeline_report_rows, export_pipeline_report
 from mmo_app import services
 from mmo_app.services import DownloadHandler, GpmLoginClient, ManualAction, PipelineOrchestrator, ProcessHandler, TikTokBrowserOutOfMemory, UploadHandler, YouTubeService
 from mmo_app.settings import DEFAULT_GPM_API_URL, Settings
+from mmo_app.ui.pages.channels_page import (
+    DEFAULT_COLUMN_WIDTHS, column_widths_from_setting, sort_channel_rows)
 from mmo_app.ui.services.repository import UIRepository, format_local_time
 from mmo_app.websub import WebSubService
 
@@ -2523,6 +2525,40 @@ class PipelineDatabaseTests(unittest.TestCase):
         finally:
             UploadHandler._find_tiktok_file_input = original_input
             UploadHandler._human_click = original_click
+
+
+class ChannelSortTests(unittest.TestCase):
+    def test_sort_channel_rows_by_display_text(self):
+        rows = [
+            {"channel_id": "c10", "title": "Kênh 10", "source_url": "",
+             "active": 1, "account_name": None},
+            {"channel_id": "c2", "title": "Kênh 2", "source_url": "",
+             "active": 0, "account_name": "Beta"},
+            {"channel_id": "c1", "title": "alpha", "source_url": "",
+             "active": 1, "account_name": "Alpha"},
+        ]
+        self.assertEqual(
+            [row["title"] for row in sort_channel_rows(rows, 0, False)],
+            ["alpha", "Kênh 2", "Kênh 10"])
+        self.assertEqual(
+            [row["title"] for row in sort_channel_rows(rows, 0, True)],
+            ["Kênh 10", "Kênh 2", "alpha"])
+        self.assertEqual(
+            [row["channel_id"] for row in sort_channel_rows(rows, 2, False)],
+            ["c1", "c2", "c10"])
+
+
+class ChannelWidthTests(unittest.TestCase):
+    def test_column_widths_from_setting(self):
+        self.assertEqual(
+            column_widths_from_setting([10, 20, 30, 40, 50, 60]),
+            [10, 20, 30, 40, 50, 60])
+        self.assertEqual(
+            column_widths_from_setting([]), list(DEFAULT_COLUMN_WIDTHS))
+        self.assertEqual(
+            column_widths_from_setting([1, 2]), list(DEFAULT_COLUMN_WIDTHS))
+        self.assertEqual(
+            column_widths_from_setting("bad"), list(DEFAULT_COLUMN_WIDTHS))
 
 
 if __name__ == "__main__": unittest.main()
