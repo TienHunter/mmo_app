@@ -142,6 +142,7 @@ class AccountsPage(QWidget):
         )
         detail = QLabel(
             f"GPM Profile: {account['gpm_profile_id'] or 'Chưa đặt'}  ·  "
+            f"Region: {account.get('region') or 'bỏ qua'}  ·  "
             f"Đã đăng hôm nay: {posts_today}/{account['daily_limit'] or '∞'}"
         )
         detail.setObjectName("muted")
@@ -222,6 +223,7 @@ class AccountsPage(QWidget):
             values["mode"],
             values["endpoint"],
             values["gpm_profile_id"],
+            values["region"],
             values["hashtags"],
             values["daily_limit"],
             values["speed"],
@@ -286,6 +288,7 @@ class AccountsPage(QWidget):
             values["ai_api_key"],
             values["ai_model"],
             values["ai_system_prompt"],
+            values["region"],
         )
         self.refresh()
         show_toast(self, f"Đã cập nhật tài khoản {values['name']}.", "success")

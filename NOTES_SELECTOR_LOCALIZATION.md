@@ -1,6 +1,24 @@
 # TODO — Làm selector TikTok không phụ thuộc ngôn ngữ/vùng
 
 Ngày ghi chú: 2026-11-10
+Cập nhật: 2026-11-28
+
+## Đã xử lý (2026-11-28)
+
+- Ô caption ưu tiên `.public-DraftEditor-content`.
+- Dialog xác nhận đăng: regex đa ngữ + fallback cấu trúc
+  `div.TUXModal[role="dialog"]` / `button.TUXButton--primary`.
+- Chẩn đoán lỗi ưu tiên selector cấu trúc (`data-e2e`, captcha iframe, URL);
+  text chỉ còn là fallback.
+- Hashtag không thấy popup: log đúng, không báo nhầm đã chọn.
+- Xác nhận đăng không còn chỉ dựa vào URL.
+
+## Còn lại
+
+- Nút chọn video fallback vẫn có `button:has-text(...)`.
+- Nút Post vẫn có `button:has-text("Đăng"/"Post")` làm fallback.
+- Popup hashtag dùng class `.mention-list-popover` (đã ổn định theo ghi chú cũ).
+
 
 ## Vấn đề
 

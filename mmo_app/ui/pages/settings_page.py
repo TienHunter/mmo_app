@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -27,11 +29,18 @@ _DEFAULT_SPLIT_THRESHOLDS = (300, 480, 900, 1080)
 
 
 class SettingsPage(QWidget):
+    binary_versions_checked = Signal(str, object)
+    binary_install_finished = Signal(str, bool, str)
+
     def __init__(self, application: Application):
         super().__init__()
         self.application = application
         self._build()
         self._load()
+        self.binary_versions_checked.connect(
+            self._on_binary_versions_checked)
+        self.binary_install_finished.connect(
+            self._on_binary_install_finished)
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -144,6 +153,24 @@ class SettingsPage(QWidget):
         self.webhook_port = QSpinBox()
         self.webhook_port.setRange(1, 65535)
         form.addRow("WebSub port", self.webhook_port)
+        self.cloudflare_quick_tunnel = QCheckBox(
+            "Tự chạy Cloudflare quick tunnel và dùng URL cho WebSub")
+        self.cloudflare_quick_tunnel.setToolTip(
+            "Không cần tự chạy cloudflared hay nhập domain. URL trycloudflare.com "
+            "được tạo mỗi lần bấm Bắt đầu và sẽ thay đổi khi khởi động lại.")
+        form.addRow("", self.cloudflare_quick_tunnel)
+        self.quick_tunnel_status = QLabel()
+        self.quick_tunnel_status.setWordWrap(True)
+        self.quick_tunnel_status.setObjectName("muted")
+        form.addRow("Quick tunnel hiện tại", self.quick_tunnel_status)
+        tunnel_hint = QLabel(
+            "Bật mục này để app tự tải cloudflared (nếu chưa có), chạy quick "
+            "tunnel và dùng URL công khai cho WebSub. Tắt để dùng domain HTTPS "
+            "cố định ở ô phía trên. Thay đổi có hiệu lực sau khi Dừng và Bắt đầu."
+        )
+        tunnel_hint.setWordWrap(True)
+        tunnel_hint.setObjectName("muted")
+        form.addRow("", tunnel_hint)
         self.youtube_cookies = QLineEdit()
         self.youtube_cookies.setPlaceholderText("Đường dẫn youtube_cookies.txt (định dạng Netscape)")
         form.addRow("File cookie YouTube", self._file_row(self.youtube_cookies))
@@ -234,6 +261,47 @@ class SettingsPage(QWidget):
         form.addRow("GPM API URL", self.gpm_api_url)
         self.gpm_reclaim = QCheckBox("Tự đóng/mở lại profile GPM khi đang bận")
         form.addRow("", self.gpm_reclaim)
+        self.ytdlp_update_mode = QComboBox()
+        self._fill_update_modes(self.ytdlp_update_mode)
+        form.addRow("Cập nhật yt-dlp", self.ytdlp_update_mode)
+        self.cloudflared_update_mode = QComboBox()
+        self._fill_update_modes(self.cloudflared_update_mode)
+        form.addRow("Cập nhật cloudflared", self.cloudflared_update_mode)
+        update_hint = QLabel(
+            "Mỗi binary chọn riêng: Tắt, Chỉ kiểm tra và báo, hoặc Tự tải và cài. "
+            "Chế độ kiểm tra hiện nút Cập nhật ở thanh trạng thái; không tự cài. "
+            "Kiểm tra tối đa 1 lần/ngày (ngày UTC). cloudflared không tự thay "
+            "khi quick tunnel đang chạy; nút Cập nhật sẽ dừng tunnel, cài rồi "
+            "bật lại."
+        )
+        update_hint.setWordWrap(True)
+        update_hint.setObjectName("muted")
+        form.addRow("", update_hint)
+        self.binary_version_status: dict[str, QLabel] = {}
+        self.binary_check_buttons: dict[str, QPushButton] = {}
+        self.binary_install_buttons: dict[str, QPushButton] = {}
+        for name in ("yt-dlp", "cloudflared"):
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            status = QLabel("Chưa kiểm tra.")
+            status.setWordWrap(True)
+            status.setObjectName("muted")
+            check = QPushButton("Kiểm tra")
+            check.clicked.connect(
+                lambda _=False, n=name: self._check_binary_version(n))
+            install = QPushButton("Cập nhật ngay")
+            install.setObjectName("primaryButton")
+            install.setVisible(False)
+            install.clicked.connect(
+                lambda _=False, n=name: self._install_binary_now(n))
+            row_layout.addWidget(status, 1)
+            row_layout.addWidget(check)
+            row_layout.addWidget(install)
+            form.addRow(name, row)
+            self.binary_version_status[name] = status
+            self.binary_check_buttons[name] = check
+            self.binary_install_buttons[name] = install
         self.max_download_workers = QSpinBox()
         self.max_download_workers.setRange(1, 10)
         form.addRow("Số video tải đồng thời", self.max_download_workers)
@@ -263,6 +331,83 @@ class SettingsPage(QWidget):
         hint.setObjectName("muted")
         form.addRow("", hint)
         return card
+
+    @staticmethod
+    def _fill_update_modes(combo: QComboBox) -> None:
+        combo.addItem("Tắt", "off")
+        combo.addItem("Chỉ kiểm tra và báo", "check")
+        combo.addItem("Tự tải và cài", "auto")
+
+    def _check_binary_version(self, name: str) -> None:
+        self.binary_check_buttons[name].setEnabled(False)
+        self.binary_install_buttons[name].setVisible(False)
+        self.binary_version_status[name].setText("Đang kiểm tra GitHub…")
+        threading.Thread(
+            target=self._check_binary_version_worker,
+            args=(name,),
+            name="binary-version-check",
+            daemon=True,
+        ).start()
+
+    def _check_binary_version_worker(self, name: str) -> None:
+        try:
+            results = self.application.check_binary_versions_now([name])
+            result = results[0] if results else {
+                "name": name, "error": "không có kết quả"}
+        except Exception as exc:
+            result = {"name": name, "error": str(exc)}
+        self.binary_versions_checked.emit(name, result)
+
+    def _on_binary_versions_checked(self, name: str, result: dict) -> None:
+        self.binary_check_buttons[name].setEnabled(True)
+        install = self.binary_install_buttons[name]
+        if result.get("error"):
+            self.binary_version_status[name].setText(
+                f"Lỗi: {result['error']}")
+            install.setVisible(False)
+            return
+        installed = result.get("installed") or "chưa có binary"
+        latest = result.get("latest") or "không rõ"
+        self.binary_version_status[name].setText(
+            f"hiện tại {installed} · mới nhất {latest}")
+        install.setText("Cập nhật ngay")
+        install.setEnabled(True)
+        install.setVisible(bool(result.get("update_available")))
+
+    def _install_binary_now(self, name: str) -> None:
+        button = self.binary_install_buttons[name]
+        button.setEnabled(False)
+        button.setText("Đang cập nhật…")
+        threading.Thread(
+            target=self._install_binary_now_worker,
+            args=(name,),
+            name="binary-install-now",
+            daemon=True,
+        ).start()
+
+    def _install_binary_now_worker(self, name: str) -> None:
+        try:
+            ok, message = self.application.install_pending_binary_updates(
+                [name])
+        except Exception as exc:
+            self.binary_install_finished.emit(name, False, str(exc))
+        else:
+            self.binary_install_finished.emit(name, ok, message)
+
+    def _on_binary_install_finished(self, name: str, ok: bool,
+                                    message: str) -> None:
+        show_toast(
+            self, message or "Đã cập nhật binary.",
+            "success" if ok else "error", 6000)
+        self.binary_version_status[name].setText(message)
+        button = self.binary_install_buttons[name]
+        labels = self.application.pending_binary_update_labels([name])
+        if labels:
+            button.setText("Cập nhật ngay")
+            button.setEnabled(True)
+            button.setVisible(True)
+        else:
+            button.setVisible(False)
 
     def _path_row(self, edit: QLineEdit) -> QWidget:
         row = QWidget()
@@ -307,6 +452,15 @@ class SettingsPage(QWidget):
         self.public_domain.setText(s.public_domain)
         self.webhook_host.setText(s.webhook_host)
         self.webhook_port.setValue(s.webhook_port)
+        self.cloudflare_quick_tunnel.setChecked(
+            bool(s.cloudflare_quick_tunnel))
+        self.quick_tunnel_status.setText(
+            s.quick_tunnel_url or "Chưa chạy (bật quick tunnel rồi bấm Bắt đầu)")
+        self.ytdlp_update_mode.setCurrentIndex(max(
+            0, self.ytdlp_update_mode.findData(s.ytdlp_update_mode)))
+        self.cloudflared_update_mode.setCurrentIndex(max(
+            0, self.cloudflared_update_mode.findData(
+                s.cloudflared_update_mode)))
         self.youtube_cookies.setText(s.youtube_cookies_path)
         self.download_quality.setCurrentIndex(
             max(0, self.download_quality.findData(s.download_quality)))
@@ -344,6 +498,10 @@ class SettingsPage(QWidget):
         s.public_domain = self.public_domain.text().strip().rstrip("/")
         s.webhook_host = self.webhook_host.text().strip() or "127.0.0.1"
         s.webhook_port = self.webhook_port.value()
+        s.cloudflare_quick_tunnel = self.cloudflare_quick_tunnel.isChecked()
+        s.ytdlp_update_mode = self.ytdlp_update_mode.currentData() or "off"
+        s.cloudflared_update_mode = (
+            self.cloudflared_update_mode.currentData() or "off")
         s.youtube_cookies_path = cookies_path
         s.download_quality = self.download_quality.currentData() or "best"
         s.caption_mode = self.caption_mode.currentData() or "fixed"
@@ -360,6 +518,7 @@ class SettingsPage(QWidget):
         s.max_upload_workers = self.max_upload_workers.value()
         s.failed_job_policy = self.failed_job_policy.currentData() or "retry"
         s.save()
+        self.application.refresh_binary_update_schedule()
         if websub_changed and self.application.started:
             self.application.restart_websub()
         show_toast(self, "Đã lưu cài đặt.", "success")

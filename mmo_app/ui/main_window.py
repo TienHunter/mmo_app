@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import sys
+import threading
 
-from PySide6.QtCore import QEvent, QObject, QSettings, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox, QApplication, QComboBox, QFrame, QHBoxLayout, QLabel,
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from ..application import Application
 from ..services import NOTIFICATION_BELL
-from .components import ActivityPanel
+from .components import ActivityPanel, show_toast
 from .controllers import RuntimeController
 from .i18n import vi
 from .pages.accounts_page import AccountsPage
@@ -27,10 +28,32 @@ from .pages.videos_page import VideosPage
 from .theme import DEFAULT_FONT_PT, ThemeMode, stylesheet
 
 
+def clamp_window_geometry(size: QSize, position: QPoint | None,
+                          available: QRect | None) -> tuple[QSize, QPoint | None]:
+    """Fit a restored window into the usable part of the screen."""
+    if available is not None:
+        available = available.adjusted(8, 8, -8, -8)
+        size = QSize(
+            min(size.width(), available.width()),
+            min(size.height(), available.height()))
+    if available is not None and isinstance(position, QPoint):
+        x = min(max(position.x(), available.left()),
+                available.right() - size.width() + 1)
+        y = min(max(position.y(), available.top()),
+                available.bottom() - size.height() + 1)
+        return size, QPoint(x, y)
+    if available is not None:
+        return size, QPoint(
+            available.left() + (available.width() - size.width()) // 2,
+            available.top() + (available.height() - size.height()) // 2)
+    return size, position
+
+
 class MainWindow(QMainWindow):
     """Phase-2 application shell. Business logic remains in Application/services."""
 
     pipeline_state_changed = Signal(bool)
+    binary_update_finished = Signal(str, bool, str)
 
     def __init__(self, application: Application):
         super().__init__()
@@ -38,13 +61,13 @@ class MainWindow(QMainWindow):
         self.controller = RuntimeController(application)
         self.preferences = QSettings("MMOApp", "MMOApp")
         self._busy_cursor = False
+        self._binary_update_busy = False
         self._theme_mode = ThemeMode(self.preferences.value("ui/theme", ThemeMode.LIGHT.value))
         self._font_pt = max(8.0, min(16.0, float(self.preferences.value("ui/font_pt", DEFAULT_FONT_PT))))
         self._nav: list[QToolButton] = []
         self.setWindowTitle("MMO App")
         self.setMinimumSize(QSize(1100, 680))
-        self.resize(self.preferences.value("ui/size", QSize(1360, 820)))
-        self.move(self.preferences.value("ui/position", self.pos()))
+        self._restore_window_geometry()
         self._build()
         self._apply_theme()
         self._restore_activity_panel()
@@ -57,6 +80,53 @@ class MainWindow(QMainWindow):
         self.controller.state_changed.connect(self.pipeline_state_changed.emit)
         self.controller.operation_failed.connect(self._show_operation_error)
         self.controller.operation_busy.connect(self._set_operation_busy)
+        self.binary_update_finished.connect(self._on_binary_update_finished)
+
+    def _restore_window_geometry(self) -> None:
+        """Restore the saved window, clamped to the current screen."""
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        if available:
+            title_height = self.style().pixelMetric(
+                QStyle.PM_TitleBarHeight, None, self)
+            available = available.adjusted(0, 0, 0, -title_height)
+        size = self.preferences.value("ui/size", QSize(1360, 820))
+        if not isinstance(size, QSize) or not size.isValid():
+            size = QSize(1360, 820)
+        position = self.preferences.value("ui/position", None)
+        if not isinstance(position, QPoint):
+            position = None
+        size, position = clamp_window_geometry(size, position, available)
+        self.resize(size)
+        if position is not None:
+            self.move(position)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        self._clamp_window_to_screen()
+
+    def _clamp_window_to_screen(self) -> None:
+        """Keep the whole frame, including title bar, inside the screen."""
+        if self.isMaximized() or self.isFullScreen():
+            return
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            return
+        available = screen.availableGeometry()
+        frame = self.frameGeometry()
+        width = min(frame.width(), available.width())
+        height = min(frame.height(), available.height())
+        if (width, height) != (frame.width(), frame.height()):
+            self.resize(
+                self.width() - (frame.width() - width),
+                self.height() - (frame.height() - height))
+            frame = self.frameGeometry()
+        x = min(max(frame.left(), available.left()),
+                available.right() - width + 1)
+        y = min(max(frame.top(), available.top()),
+                available.bottom() - height + 1)
+        if (x, y) != (frame.left(), frame.top()):
+            self.move(x, y)
 
     def _build(self) -> None:
         root = QWidget()
@@ -192,6 +262,17 @@ class MainWindow(QMainWindow):
         self.stop_bell_button.setVisible(False)
         self.stop_bell_button.clicked.connect(NOTIFICATION_BELL.stop)
         status.addWidget(self.tunnel_status, 1)
+        self.update_buttons: dict[str, QPushButton] = {}
+        for name in ("yt-dlp", "cloudflared"):
+            button = QPushButton("Cập nhật " + name)
+            button.setObjectName("primaryButton")
+            button.setToolTip(
+                f"Tải và cài bản {name} mới. Không tự cài khi bạn chưa bấm.")
+            button.setVisible(False)
+            button.clicked.connect(
+                lambda _=False, n=name: self._install_binary_updates(n))
+            status.addPermanentWidget(button)
+            self.update_buttons[name] = button
         status.addPermanentWidget(self.stop_bell_button)
         status.addPermanentWidget(self.task_status)
         status.addPermanentWidget(self.disk_status)
@@ -199,6 +280,56 @@ class MainWindow(QMainWindow):
         self.bell_timer.setInterval(500)
         self.bell_timer.timeout.connect(self._sync_bell_button)
         self.bell_timer.start()
+        self.binary_update_timer = QTimer(self)
+        self.binary_update_timer.setInterval(2000)
+        self.binary_update_timer.timeout.connect(self._sync_binary_update_button)
+        self.binary_update_timer.start()
+
+    def _sync_binary_update_button(self) -> None:
+        if self._binary_update_busy:
+            return
+        for name, button in self.update_buttons.items():
+            labels = self.application.pending_binary_update_labels([name])
+            if not labels:
+                button.setVisible(False)
+                continue
+            visible = button.isVisible()
+            button.setText("Cập nhật " + labels[0])
+            button.setVisible(True)
+            if not visible:
+                show_toast(
+                    self, "Có bản cập nhật: " + labels[0], "info", 6000)
+
+    def _install_binary_updates(self, name: str) -> None:
+        self._binary_update_busy = True
+        for button in self.update_buttons.values():
+            button.setEnabled(False)
+        self.update_buttons[name].setText("Đang cập nhật…")
+        threading.Thread(
+            target=self._install_binary_updates_worker,
+            args=(name,),
+            name="binary-update-install",
+            daemon=True,
+        ).start()
+
+    def _install_binary_updates_worker(self, name: str) -> None:
+        try:
+            ok, message = self.application.install_pending_binary_updates(
+                [name])
+        except Exception as exc:
+            self.binary_update_finished.emit(name, False, str(exc))
+        else:
+            self.binary_update_finished.emit(name, ok, message)
+
+    def _on_binary_update_finished(self, name: str, ok: bool,
+                                   message: str) -> None:
+        self._binary_update_busy = False
+        for button in self.update_buttons.values():
+            button.setEnabled(True)
+        show_toast(
+            self, message or "Đã cập nhật binary.",
+            "success" if ok else "error", 6000)
+        self._sync_binary_update_button()
 
     def _sync_bell_button(self) -> None:
         self.stop_bell_button.setVisible(NOTIFICATION_BELL.is_playing)
@@ -307,8 +438,13 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # type: ignore[override]
-        self.preferences.setValue("ui/size", self.size())
-        self.preferences.setValue("ui/position", self.pos())
+        if self.isMaximized():
+            normal = self.normalGeometry()
+            saved_size, saved_position = normal.size(), normal.topLeft()
+        else:
+            saved_size, saved_position = self.size(), self.pos()
+        self.preferences.setValue("ui/size", saved_size)
+        self.preferences.setValue("ui/position", saved_position)
         answer = QMessageBox.question(
             self, "Thoát MMO App", "Bạn có muốn dừng hoàn toàn ứng dụng?\n\nChọn Không để tiếp tục chạy dưới khay hệ thống.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,

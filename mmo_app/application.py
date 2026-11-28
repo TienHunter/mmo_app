@@ -5,12 +5,17 @@ import os
 import threading
 import time
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from .database import Database
 from .services import PipelineOrchestrator, YouTubeService
 from .settings import Settings
 from .settings import bundled_path
+from .tunnel import CloudflareQuickTunnel
+from .updater import CLOUDFLARED, YT_DLP, BinaryUpdater, UpdateDeferred
 from .websub import WebSubService
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Application:
@@ -26,15 +31,34 @@ class Application:
         self.youtube = YouTubeService(self.database, self.settings)
         self.websub = WebSubService(self.database, self.settings, self.youtube)
         self.pipeline = PipelineOrchestrator(self.database, self.settings)
+        self.updater = BinaryUpdater(Path(self.settings.data_dir))
+        self.tunnel = CloudflareQuickTunnel(
+            self.settings,
+            self.updater,
+            event=lambda level, message: self.database.event(
+                None, level.upper(), message),
+        )
         self.stop_event = threading.Event()
         self.websub_scheduler_thread: threading.Thread | None = None
         self.websub_subscribe_thread: threading.Thread | None = None
+        self.binary_update_thread: threading.Thread | None = None
+        self.pending_binary_updates: list[dict[str, str]] = []
+        self._pending_updates_lock = threading.Lock()
         self._websub_thread_lock = threading.Lock()
         self.started = False
 
     def start(self) -> bool:
         was_running = self.is_running
-        self._validate_ready_to_start()
+        self._validate_channels_ready()
+        self._prepare_binaries_before_start()
+        if self.settings.cloudflare_quick_tunnel:
+            self.tunnel.start()
+        try:
+            self._validate_ready_to_start()
+        except Exception:
+            if self.settings.cloudflare_quick_tunnel:
+                self.tunnel.stop()
+            raise
         self.started = True
         self.stop_event.clear()
         self.websub.start()
@@ -43,6 +67,7 @@ class Application:
             self.websub_scheduler_thread = threading.Thread(
                 target=self._websub_loop, name="websub-scheduler", daemon=True)
             self.websub_scheduler_thread.start()
+        self._start_binary_update_thread()
         return not was_running
 
     def kill_running_jobs(self) -> tuple[int, int]:
@@ -54,10 +79,13 @@ class Application:
         self.stop_event.set()
         self.websub.stop()
         self.pipeline.pause()
+        self.tunnel.stop()
         if self.websub_scheduler_thread:
             self.websub_scheduler_thread.join(3)
         if self.websub_subscribe_thread:
             self.websub_subscribe_thread.join(3)
+        if self.binary_update_thread:
+            self.binary_update_thread.join(3)
 
     @property
     def is_running(self) -> bool:
@@ -78,10 +106,13 @@ class Application:
         self.stop_event.set()
         self.websub.stop()
         self.pipeline.stop()
+        self.tunnel.stop()
         if self.websub_scheduler_thread:
             self.websub_scheduler_thread.join(3)
         if self.websub_subscribe_thread:
             self.websub_subscribe_thread.join(3)
+        if self.binary_update_thread:
+            self.binary_update_thread.join(3)
 
     def _websub_loop(self) -> None:
         next_renew = 0.0
@@ -121,13 +152,247 @@ class Application:
             thread.start()
 
     def _validate_ready_to_start(self) -> None:
+        self._validate_channels_ready()
+        if not self.settings.websub_public_domain:
+            if self.settings.cloudflare_quick_tunnel:
+                raise RuntimeError(
+                    "WebSub cần Cloudflare quick tunnel nhưng chưa lấy được URL. "
+                    "Kiểm tra mạng rồi bấm Bắt đầu lại.")
+            raise RuntimeError(
+                "WebSub cần Public domain HTTPS. Hãy nhập domain trong Cài đặt "
+                "hoặc bật Cloudflare quick tunnel.")
+
+    def _validate_channels_ready(self) -> None:
         with self.database.connect() as connection:
             has_channels = connection.execute("SELECT 1 FROM channels WHERE active=1 LIMIT 1").fetchone()
             has_routes = connection.execute("SELECT 1 FROM channel_routes WHERE active=1 LIMIT 1").fetchone()
         if not has_routes or not has_channels:
             raise RuntimeError("Chưa có layout/kênh YouTube. Hãy nhập cấu hình trong tab 'Luồng YouTube → TikTok', bấm lưu rồi mới bấm Bắt đầu.")
-        if not self.settings.public_domain:
-            raise RuntimeError("WebSub cần Public domain HTTPS. Hãy nhập domain trong Cài đặt.")
+
+    def _has_leased_jobs(self) -> bool:
+        try:
+            with self.database.connect() as connection:
+                return connection.execute(
+                    "SELECT 1 FROM jobs WHERE status='leased' LIMIT 1"
+                ).fetchone() is not None
+        except Exception:
+            LOGGER.exception("Could not check leased jobs; deferring binary update")
+            return True
+
+    @staticmethod
+    def _binary_target(name: str):
+        return YT_DLP if name == YT_DLP.name else CLOUDFLARED
+
+    def _update_mode(self, target) -> str:
+        field = ("ytdlp_update_mode" if target.name == YT_DLP.name
+                 else "cloudflared_update_mode")
+        value = str(getattr(self.settings, field, "off") or "off").lower()
+        return value if value in {"off", "check", "auto"} else "off"
+
+    def _update_targets(self) -> list:
+        return [target for target in (YT_DLP, CLOUDFLARED)
+                if self._update_mode(target) != "off"]
+
+    def _prepare_binaries_before_start(self) -> None:
+        targets = self._update_targets()
+        if not targets:
+            return
+        if not self.updater.should_check_today():
+            return
+        if self._has_leased_jobs():
+            return
+        auto_targets = [
+            target for target in targets if self._update_mode(target) == "auto"]
+        check_targets = [
+            target for target in targets if self._update_mode(target) == "check"]
+        deferred = (
+            self._run_binary_updates(auto_targets) if auto_targets else False)
+        if check_targets:
+            self._check_binary_updates(check_targets)
+        if not deferred:
+            self.updater.mark_checked()
+
+    def _check_binary_updates(self, targets) -> None:
+        found = []
+        for target in targets:
+            try:
+                tag = self.updater.available_version(target)
+            except Exception as exc:
+                self.database.event(
+                    None, "WARNING",
+                    f"Kiểm tra bản mới {target.name} lỗi: {exc}")
+                continue
+            if tag:
+                found.append({"name": target.name, "tag": tag})
+                self.database.event(
+                    None, "INFO",
+                    f"Có bản cập nhật {target.name} {tag}; bấm nút Cập nhật để cài")
+        if not found:
+            return
+        with self._pending_updates_lock:
+            pending = {item["name"]: item for item in self.pending_binary_updates}
+            for item in found:
+                pending[item["name"]] = item
+            self.pending_binary_updates = list(pending.values())
+
+    def pending_binary_update_labels(self, names: list[str] | None = None) -> list[str]:
+        with self._pending_updates_lock:
+            return [f"{item['name']} {item['tag']}"
+                    for item in self.pending_binary_updates
+                    if names is None or item["name"] in names]
+
+    def check_binary_versions_now(self, names: list[str] | None = None) -> list[dict]:
+        """Manual check: return installed/latest versions and queue updates."""
+        if names is None:
+            targets = [YT_DLP]
+            if (self.settings.cloudflare_quick_tunnel
+                    or self.updater.binary_path(CLOUDFLARED).is_file()):
+                targets.append(CLOUDFLARED)
+        else:
+            targets = [
+                self._binary_target(name) for name in names
+                if name in {YT_DLP.name, CLOUDFLARED.name}]
+        results: list[dict] = []
+        for target in targets:
+            try:
+                info = self.updater.version_info(target)
+            except Exception as exc:
+                results.append({"name": target.name, "error": str(exc)})
+                continue
+            results.append({"name": target.name, **info})
+        checked_names = {item["name"] for item in results}
+        with self._pending_updates_lock:
+            pending = {
+                item["name"]: item for item in self.pending_binary_updates
+                if item["name"] not in checked_names}
+            for item in results:
+                if item.get("update_available"):
+                    pending[item["name"]] = {
+                        "name": item["name"], "tag": item["latest"]}
+            self.pending_binary_updates = list(pending.values())
+        return results
+
+    def install_pending_binary_updates(self, names: list[str] | None = None) -> tuple[bool, str]:
+        """Install pending updates, optionally only the named binaries."""
+        with self._pending_updates_lock:
+            pending = list(self.pending_binary_updates)
+        selected_names = {
+            item["name"] for item in pending
+            if names is None or item["name"] in names}
+        selected = [
+            item for item in pending if item["name"] in selected_names]
+        if not selected:
+            return True, "Không có bản cập nhật nào đang chờ."
+        if self._has_leased_jobs():
+            raise RuntimeError(
+                "Đang có job chạy nên chưa cập nhật binary. "
+                "Đợi job xong rồi bấm Cập nhật lại.")
+        remaining: list[dict[str, str]] = []
+        messages: list[str] = []
+        for item in selected:
+            target = self._binary_target(item["name"])
+            restart_tunnel = (
+                target.name == CLOUDFLARED.name and self.tunnel.running)
+            if restart_tunnel:
+                self.tunnel.stop()
+            try:
+                message = self.updater.update(
+                    target,
+                    can_update=lambda: not self._has_leased_jobs(),
+                )
+                messages.append(message)
+                self.database.event(
+                    None, "INFO", f"Cập nhật binary: {message}")
+            except UpdateDeferred as exc:
+                remaining.append(item)
+                messages.append(str(exc))
+                self.database.event(None, "INFO", f"Cập nhật binary: {exc}")
+            except Exception as exc:
+                remaining.append(item)
+                messages.append(f"{target.name}: {exc}")
+                self.database.event(
+                    None, "WARNING",
+                    f"Cập nhật binary {target.name} lỗi: {exc}")
+            finally:
+                if restart_tunnel and self.started:
+                    try:
+                        self.tunnel.start()
+                        self.restart_websub()
+                    except Exception as exc:
+                        remaining.append(item)
+                        messages.append(f"Cloudflare quick tunnel: {exc}")
+                        self.database.event(
+                            None, "ERROR",
+                            f"Cloudflare quick tunnel không khởi động lại được: {exc}")
+        with self._pending_updates_lock:
+            others = [
+                item for item in self.pending_binary_updates
+                if item["name"] not in selected_names]
+            self.pending_binary_updates = others + remaining
+        return not remaining, "\n".join(messages)
+
+    def refresh_binary_update_schedule(self) -> None:
+        if self.started:
+            self._start_binary_update_thread()
+
+    def _run_binary_updates(self, targets) -> bool:
+        """Update targets; return True when a target was deferred by running jobs."""
+        deferred = False
+        for target in targets:
+            try:
+                message = self.updater.update(
+                    target,
+                    can_update=lambda: not self._has_leased_jobs(),
+                )
+                self.database.event(None, "INFO", f"Cập nhật binary: {message}")
+            except UpdateDeferred as exc:
+                deferred = True
+                self.database.event(None, "INFO", f"Cập nhật binary: {exc}")
+            except Exception as exc:
+                self.database.event(
+                    None, "WARNING",
+                    f"Cập nhật binary {target.name} lỗi: {exc}")
+        return deferred
+
+    def _start_binary_update_thread(self) -> None:
+        if not self._update_targets():
+            return
+        if self.binary_update_thread and self.binary_update_thread.is_alive():
+            return
+        self.binary_update_thread = threading.Thread(
+            target=self._binary_update_loop,
+            name="binary-updater",
+            daemon=True,
+        )
+        self.binary_update_thread.start()
+
+    def _binary_update_loop(self) -> None:
+        while not self.stop_event.is_set():
+            targets = self._update_targets()
+            if not targets:
+                return
+            deferred = False
+            if self.updater.should_check_today():
+                if self._has_leased_jobs():
+                    deferred = True
+                else:
+                    auto_targets = [
+                        target for target in targets
+                        if self._update_mode(target) == "auto"
+                        and not (
+                            target.name == CLOUDFLARED.name
+                            and self.tunnel.running)]
+                    check_targets = [
+                        target for target in targets
+                        if self._update_mode(target) == "check"]
+                    if auto_targets:
+                        deferred = self._run_binary_updates(auto_targets)
+                    if check_targets:
+                        self._check_binary_updates(check_targets)
+                    if not deferred:
+                        self.updater.mark_checked()
+            if self.stop_event.wait(1800 if deferred else 3600):
+                return
 
 
 def configure_logging(settings: Settings) -> None:

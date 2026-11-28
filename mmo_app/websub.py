@@ -30,7 +30,7 @@ class WebSubService:
 
     @property
     def callback_url(self) -> str:
-        return self.settings.public_domain.rstrip("/") + "/webhook"
+        return self.settings.websub_public_domain.rstrip("/") + "/webhook"
 
     def _channel_label(self, channel_id: str) -> str:
         with self.db.connect() as connection:
@@ -103,7 +103,7 @@ class WebSubService:
         LOGGER.info("WebSub callback listening on http://%s:%s/webhook", self.settings.webhook_host, self.settings.webhook_port)
         self._event(
             "info",
-            f"WebSub đang lắng nghe tại http://{self.settings.webhook_host}:{self.settings.webhook_port}/webhook; callback public: {self.callback_url if self.settings.public_domain else 'chưa cấu hình'}",
+            f"WebSub đang lắng nghe tại http://{self.settings.webhook_host}:{self.settings.webhook_port}/webhook; callback public: {self.callback_url if self.settings.websub_public_domain else 'chưa cấu hình'}",
         )
 
     def stop(self) -> None:
@@ -117,9 +117,9 @@ class WebSubService:
             return self._renew_due_locked(force)
 
     def _renew_due_locked(self, force: bool) -> int:
-        if not self.settings.public_domain:
-            LOGGER.warning("WebSub chưa subscribe: PUBLIC_DOMAIN đang trống")
-            self._event("warning", "WebSub chưa subscribe: Public domain HTTPS đang trống")
+        if not self.settings.websub_public_domain:
+            LOGGER.warning("WebSub chưa subscribe: public domain/quick tunnel URL đang trống")
+            self._event("warning", "WebSub chưa subscribe: Public domain/quick tunnel URL đang trống")
             return 0
         self.youtube.sync_channels()
         threshold = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()

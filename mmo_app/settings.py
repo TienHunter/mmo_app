@@ -32,6 +32,8 @@ class Settings:
     channel_ids: list[str] = field(default_factory=list)
     youtube_channel_urls: list[str] = field(default_factory=list)
     public_domain: str = ""
+    cloudflare_quick_tunnel: bool = False
+    quick_tunnel_url: str = ""
     webhook_host: str = "127.0.0.1"
     webhook_port: int = 8000
     websub_renew_interval_seconds: int = 3600
@@ -47,6 +49,8 @@ class Settings:
     use_vpn_for_youtube: bool = False
     youtube_cookies_path: str = ""
     download_quality: str = "best"
+    ytdlp_update_mode: str = "off"
+    cloudflared_update_mode: str = "off"
     output_aspect_ratio: str = "original"
     overlay_text_enabled: bool = False
     overlay_font_path: str = ""
@@ -80,6 +84,12 @@ class Settings:
         return Path(self.data_dir) / "mmo_app.db"
 
     @property
+    def websub_public_domain(self) -> str:
+        if self.cloudflare_quick_tunnel:
+            return self.quick_tunnel_url.strip().rstrip("/")
+        return self.public_domain.strip().rstrip("/")
+
+    @property
     def log_dir(self) -> Path:
         return Path(self.data_dir) / "logs"
 
@@ -93,6 +103,12 @@ class Settings:
         raw = json.loads(path.read_text(encoding="utf-8"))
         allowed = cls.__dataclass_fields__.keys()
         value = cls(**{key: raw[key] for key in allowed if key in raw})
+        if "ytdlp_update_mode" not in raw and "cloudflared_update_mode" not in raw:
+            legacy_auto = bool(raw.get("auto_update_binaries"))
+            legacy_check = bool(raw.get("check_binary_updates"))
+            legacy_mode = "auto" if legacy_auto else ("check" if legacy_check else "off")
+            value.ytdlp_update_mode = legacy_mode
+            value.cloudflared_update_mode = legacy_mode
         if value.gpm_api_url.strip().rstrip("/") in LEGACY_GPM_API_URLS:
             value.gpm_api_url = DEFAULT_GPM_API_URL
         value.ensure_dirs()

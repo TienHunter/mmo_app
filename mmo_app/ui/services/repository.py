@@ -331,6 +331,7 @@ class UIRepository:
         mode: str = "cdp",
         endpoint: str = "",
         gpm_profile_id: str = "",
+        region: str = "",
         hashtags: str = "",
         daily_limit: int = 3,
         speed: float = 1.0,
@@ -352,13 +353,13 @@ class UIRepository:
         with self.database.connect() as connection:
             cursor = connection.execute(
                 """INSERT INTO tiktok_accounts(
-                     name,mode,endpoint,gpm_profile_id,hashtags,daily_limit,
+                     name,mode,endpoint,gpm_profile_id,region,hashtags,daily_limit,
                      speed,zoom_width_percent,zoom_height_percent,
                      caption_mode,caption_text,output_dir,notification_sound,
                      split_enabled,overlay_enabled,background_path,publish_enabled,
                      ai_api_url,ai_api_key,ai_model,ai_system_prompt)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, output_dir, notification_sound,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
@@ -398,6 +399,7 @@ class UIRepository:
         ai_api_key: str = "",
         ai_model: str = "",
         ai_system_prompt: str = "",
+        region: str = "",
     ) -> None:
         with self.database.connect() as connection:
             connection.execute(
@@ -406,14 +408,14 @@ class UIRepository:
                        speed=?,zoom_width_percent=?,zoom_height_percent=?,
                        caption_mode=?,caption_text=?,output_dir=?,notification_sound=?,
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
-                       ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?
+                       ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?
                    WHERE id=?""",
                 (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, output_dir, notification_sound,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
-                 ai_api_url, ai_api_key, ai_model, ai_system_prompt, account_id),
+                 ai_api_url, ai_api_key, ai_model, ai_system_prompt, region, account_id),
             )
 
     def any_account_publish_enabled(self) -> bool:
