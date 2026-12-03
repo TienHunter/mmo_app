@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ..components import CopyableTable, TablePager
+from ..components import CopyableTable, TablePager, TableSorter
 from ..services.repository import (
     JOB_KIND_LABELS,
     JOB_STATUS_LABELS,
@@ -82,6 +82,29 @@ class JobsPage(QWidget):
         self.pager = TablePager()
         self.pager.page_changed.connect(self._render_page)
         layout.addWidget(self.pager)
+        self.sorter = TableSorter(
+            self.table, self._sort_text, self._sort_changed)
+
+    def _sort_text(self, job: dict, column: int) -> str:
+        if column == 0:
+            return str(job["id"])
+        if column == 1:
+            return JOB_KIND_LABELS.get(job["kind"], job["kind"])
+        if column == 2:
+            return job["video_title"] or ""
+        if column == 3:
+            return JOB_STATUS_LABELS.get(job["status"], job["status"])
+        if column == 4:
+            return f"{job['attempts']}/{job['max_attempts']}"
+        if column == 5:
+            return format_local_time(job["created_at"])
+        if column == 6:
+            return format_local_time(job["updated_at"])
+        return job["error_message"] or ""
+
+    def _sort_changed(self) -> None:
+        self.pager.reset()
+        self._render_page()
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -96,7 +119,8 @@ class JobsPage(QWidget):
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)
-        self._page_rows = self.pager.page_rows(getattr(self, "_all_rows", []))
+        self._page_rows = self.pager.page_rows(
+            self.sorter.apply(getattr(self, "_all_rows", [])))
         for job in self._page_rows:
             row = self.table.rowCount()
             self.table.insertRow(row)

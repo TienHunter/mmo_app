@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..application import Application
+from ..resources import ResourceMonitor
 from ..services import NOTIFICATION_BELL
 from .components import ActivityPanel, show_toast
 from .controllers import RuntimeController
@@ -20,6 +22,7 @@ from .i18n import vi
 from .pages.accounts_page import AccountsPage
 from .pages.channels_page import ChannelsPage
 from .pages.dashboard_page import DashboardPage
+from .pages.gpm_profiles_page import GpmProfilesPage
 from .pages.jobs_page import JobsPage
 from .pages.logs_page import LogsPage
 from .pages.queue_page import QueuePage
@@ -54,6 +57,7 @@ class MainWindow(QMainWindow):
 
     pipeline_state_changed = Signal(bool)
     binary_update_finished = Signal(str, bool, str)
+    resources_sampled = Signal(object)
 
     def __init__(self, application: Application):
         super().__init__()
@@ -81,6 +85,7 @@ class MainWindow(QMainWindow):
         self.controller.operation_failed.connect(self._show_operation_error)
         self.controller.operation_busy.connect(self._set_operation_busy)
         self.binary_update_finished.connect(self._on_binary_update_finished)
+        self.resources_sampled.connect(self._on_resources_sampled)
 
     def _restore_window_geometry(self) -> None:
         """Restore the saved window, clamped to the current screen."""
@@ -149,6 +154,8 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.dashboard)
         self.accounts = AccountsPage(self.application)
         self.stack.addWidget(self.accounts)
+        self.gpm_profiles = GpmProfilesPage(self.application)
+        self.stack.addWidget(self.gpm_profiles)
         self.videos = VideosPage(self.application)
         self.stack.addWidget(self.videos)
         self.channels = ChannelsPage(self.application)
@@ -192,7 +199,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(sub)
         layout.addSpacing(24)
         navigation = [
-            ("⌂", vi.NAV_DASHBOARD), ("◉", vi.NAV_ACCOUNTS), ("▣", vi.NAV_VIDEOS),
+            ("⌂", vi.NAV_DASHBOARD), ("◉", vi.NAV_ACCOUNTS), ("◈", vi.NAV_GPM_PROFILES),
+            ("▣", vi.NAV_VIDEOS),
             ("◌", vi.NAV_CHANNELS), ("◷", vi.NAV_QUEUE), ("▥", vi.NAV_JOBS),
             ("≡", vi.NAV_LOGS), ("⚙", vi.NAV_SETTINGS),
         ]
@@ -255,7 +263,10 @@ class MainWindow(QMainWindow):
         self.setStatusBar(status)
         self.tunnel_status = QLabel(vi.TUNNEL_UNKNOWN)
         self.task_status = QLabel(vi.TASKS_IDLE)
-        self.disk_status = QLabel("Dung lượng ổ đĩa: sẽ kiểm tra khi kết nối dữ liệu")
+        self.disk_status = QLabel("Tool: đang đọc…")
+        self.disk_status.setToolTip(
+            "CPU/RAM của app và tiến trình con (ffmpeg, yt-dlp, Playwright); "
+            "cập nhật mỗi 3 giây")
         self.stop_bell_button = QPushButton("Tắt chuông")
         self.stop_bell_button.setObjectName("primaryButton")
         self.stop_bell_button.setToolTip("Dừng chuông video mới")
@@ -284,6 +295,65 @@ class MainWindow(QMainWindow):
         self.binary_update_timer.setInterval(2000)
         self.binary_update_timer.timeout.connect(self._sync_binary_update_button)
         self.binary_update_timer.start()
+        self.resources = ResourceMonitor()
+        self._resources_busy = False
+        self.resources_timer = QTimer(self)
+        self.resources_timer.setInterval(3000)
+        self.resources_timer.timeout.connect(self._sample_resources)
+        self.resources_timer.start()
+        self._sample_resources()
+
+    def _sample_resources(self) -> None:
+        if self._resources_busy:
+            return
+        self._resources_busy = True
+        threading.Thread(
+            target=self._sample_resources_worker,
+            name="resource-monitor",
+            daemon=True,
+        ).start()
+
+    def _sample_resources_worker(self) -> None:
+        try:
+            ram_used, ram_total = self.resources.system_memory()
+            data = {
+                "tool": self.resources.process_usage(),
+                "system": {
+                    "cpu": self.resources.system_cpu_percent(),
+                    "ram_used": ram_used,
+                    "ram_total": ram_total,
+                    "gpu": self.resources.gpu(),
+                    "disk_free": self.resources.disk_free_gb(
+                        self.application.settings.output_dir
+                        or self.application.settings.data_dir),
+                },
+            }
+        except Exception:
+            data = None
+        self.resources_sampled.emit(data)
+
+    def _on_resources_sampled(self, data) -> None:
+        self._resources_busy = False
+        if not data:
+            self.disk_status.setText("Tài nguyên: không đọc được")
+            self.dashboard.set_performance(None)
+            return
+        system = data["system"]
+        parts = [
+            f"Máy: CPU {system['cpu']:.0f}%",
+            f"RAM {system['ram_used']:.1f}/{system['ram_total']:.1f} GB",
+        ]
+        if system.get("gpu"):
+            percent, _vram_used, _vram_total = system["gpu"]
+            parts.append(f"GPU {percent:.0f}%")
+        if system.get("disk_free", -1) >= 0:
+            drive = Path(self.application.settings.output_dir
+                         or self.application.settings.data_dir).drive or "?"
+            parts.append(f"Ổ {drive} {system['disk_free']:.1f} GB")
+        cpu, ram_mb, processes = data["tool"]
+        parts.append(f"Tool: CPU {cpu:.0f}% · RAM {ram_mb:.0f} MB · {processes} tiến trình")
+        self.disk_status.setText(" | ".join(parts))
+        self.dashboard.set_performance(data)
 
     def _sync_binary_update_button(self) -> None:
         if self._binary_update_busy:
@@ -333,6 +403,10 @@ class MainWindow(QMainWindow):
 
     def _sync_bell_button(self) -> None:
         self.stop_bell_button.setVisible(NOTIFICATION_BELL.is_playing)
+        tunnel_text = self.application.tunnel.status_text()
+        if tunnel_text != self.tunnel_status.text():
+            self.tunnel_status.setText(tunnel_text)
+            self.tunnel_status.setToolTip(tunnel_text)
 
     def _build_tray(self) -> None:
         self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.SP_ComputerIcon), self)

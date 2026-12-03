@@ -8,7 +8,8 @@ File này khoá các yêu cầu để thi công khi môi trường chạy lệnh
 
 Khi có thông báo video mới từ kênh YouTube:
 
-1. Tải video về.
+1. Tải video về, sau khi lọc `channel_route_sources.video_type`
+   (`all` / `long` / `short`). Short = video dọc/vuông tối đa 180 giây.
 2. Phát chuông thông báo desktop (giả định: dùng `winsound` hoặc thông báo hệ thống).
 3. Xử lý video theo cấu hình của kênh TikTok tương ứng.
 4. Sau khi cắt xong, thêm vào tab "Hàng đợi & lịch đăng" với trạng thái `pending`.
@@ -17,7 +18,9 @@ Khi có thông báo video mới từ kênh YouTube:
 
 Mỗi `tiktok_accounts` cần thêm các trường:
 
-- `speed` (REAL, mặc định 1.0): tăng/giảm tốc độ video.
+- `speed` (REAL, mặc định 1.0): tăng/giảm tốc độ video. Kênh YouTube dùng
+  `follow_account` của `channel_route_sources`: 1 = theo tài khoản, 0 = dùng
+  speed/zoom/trim riêng của kênh (speed 0 fallback về speed tài khoản).
 - `zoom_width_percent` (INTEGER, mặc định 100): zoom chiều rộng.
 - `zoom_height_percent` (INTEGER, mặc định 100): zoom chiều cao.
 - `caption_mode` (TEXT, `fixed` hoặc `ai`): caption có sẵn hay sinh bằng AI.
@@ -42,6 +45,11 @@ Giả định: zoom width/height độc lập nhau, khoảng 0–300, mặc đ�
 | trên 18 phút | 5 |
 
 - Tối đa 5 phần.
+- Tuỳ chọn **Trung bình mỗi phần** (Cài đặt → Cắt video tự động, nhập
+  phút:giây, đặt riêng cho từng case chia 2/3/4/5 phần, 0:00 = tắt): với case
+  N phần, tổng thời lượng giữ lại = giá trị của case N × N, tính trên thời
+  lượng sau speed và sau cắt đầu/cuối. Nếu nguồn dài hơn tổng này thì bỏ phần
+  cuối dư; nếu ngắn hơn thì dùng hết.
 - Các phần gần bằng nhau nhưng **không giống hệt nhau**: áp dụng lệch ±3–5%
   so với độ dài trung bình, phần cuối hấp thụ phần dư; không tạo phần cuối
   quá ngắn (giữ trong khoảng 90–110% độ dài trung bình).
@@ -67,6 +75,8 @@ Giả định: zoom width/height độc lập nhau, khoảng 0–300, mặc đ�
   "For You" của TikTok.
 - Padding giữa chữ và nền trắng: **10px**.
 - Font: **Arial Bold** (`arialbd.ttf`), fallback Arial.
+- Video Short (≤180 giây, dọc/vuông) **không chèn caption overlay** lên hình,
+  kể cả khi tài khoản bật overlay.
 
 ## 6. Thư mục và tên file
 

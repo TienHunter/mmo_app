@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -94,6 +96,7 @@ class DashboardPage(QWidget):
         middle.addWidget(self._build_health(), 2)
         layout.addLayout(middle)
 
+        layout.addWidget(self._build_performance())
         layout.addWidget(self._build_trend())
         layout.addWidget(self._build_activity(), 1)
 
@@ -185,7 +188,22 @@ class DashboardPage(QWidget):
         card.setObjectName("card")
         layout = QVBoxLayout(card)
         layout.setContentsMargins(20, 18, 20, 18)
-        layout.addWidget(QLabel("Video đã đăng (7 ngày gần nhất)", objectName="pageTitle"))
+        header = QHBoxLayout()
+        self.trend_title = QLabel(objectName="pageTitle")
+        header.addWidget(self.trend_title)
+        header.addStretch()
+        self.trend_range = QComboBox()
+        for label, days in (("7 ngày", 7), ("14 ngày", 14), ("30 ngày", 30)):
+            self.trend_range.addItem(label, days)
+        self.trend_range.setToolTip("Khoảng thời gian của biểu đồ")
+        self.trend_range.currentIndexChanged.connect(self._refresh_trend)
+        header.addWidget(self.trend_range)
+        self.trend_account = QComboBox()
+        self.trend_account.setMinimumWidth(180)
+        self.trend_account.setToolTip("Lọc biểu đồ theo tài khoản TikTok")
+        self.trend_account.currentIndexChanged.connect(self._refresh_trend)
+        header.addWidget(self.trend_account)
+        layout.addLayout(header)
         self.chart = BarChart()
         layout.addWidget(self.chart)
         return card
@@ -207,6 +225,69 @@ class DashboardPage(QWidget):
         layout.addWidget(self.activity_table)
         return card
 
+    def _build_performance(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(8)
+        layout.addWidget(QLabel("Hiệu năng máy", objectName="pageTitle"))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(4)
+        self.performance_values: dict[str, QLabel] = {}
+        metrics = (
+            ("system_cpu", "CPU máy"),
+            ("system_ram", "RAM máy"),
+            ("gpu", "GPU"),
+            ("disk", "Ổ chứa output"),
+            ("tool", "Tool (app + tiến trình con)"),
+        )
+        for row, (key, label) in enumerate(metrics):
+            name = QLabel(label)
+            name.setObjectName("muted")
+            value = QLabel("—")
+            value.setWordWrap(True)
+            self.performance_values[key] = value
+            grid.addWidget(name, row, 0)
+            grid.addWidget(value, row, 1)
+        layout.addLayout(grid)
+        hint = QLabel(
+            "Cập nhật mỗi 3 giây. Chrome do GPM mở không tính vào dòng Tool; "
+            "GPU cần nvidia-smi trong PATH.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        return card
+
+    def set_performance(self, data) -> None:
+        if not data:
+            self.performance_values["system_cpu"].setText("không đọc được")
+            return
+        system = data.get("system") or {}
+        self.performance_values["system_cpu"].setText(
+            f"{system.get('cpu', 0.0):.0f}%")
+        self.performance_values["system_ram"].setText(
+            f"{system.get('ram_used', 0.0):.1f}/{system.get('ram_total', 0.0):.1f} GB")
+        gpu = system.get("gpu")
+        if gpu:
+            percent, vram_used, vram_total = gpu
+            self.performance_values["gpu"].setText(
+                f"{percent:.0f}% · VRAM {vram_used:.1f}/{vram_total:.1f} GB")
+        else:
+            self.performance_values["gpu"].setText("không có nvidia-smi")
+        disk_free = float(system.get("disk_free", -1.0))
+        if disk_free >= 0:
+            drive = Path(self.application.settings.output_dir
+                         or self.application.settings.data_dir).drive or "?"
+            self.performance_values["disk"].setText(
+                f"Ổ {drive} còn {disk_free:.1f} GB trống")
+        else:
+            self.performance_values["disk"].setText("không đọc được")
+        tool_cpu, tool_ram_mb, tool_processes = data["tool"]
+        self.performance_values["tool"].setText(
+            f"CPU {tool_cpu:.0f}% · RAM {tool_ram_mb:.0f} MB · {tool_processes} tiến trình")
+
     def refresh(self) -> None:
         summary = self.repository.dashboard_summary()
         for key, value in summary.items():
@@ -215,10 +296,33 @@ class DashboardPage(QWidget):
         running = self.application.is_running
         self.set_running(running)
         self._render_attention(self.repository.attention_items())
-        trend = self.repository.posting_trend(7)
-        self.chart.set_data([item["label"] for item in trend], [item["count"] for item in trend])
+        self._refresh_account_filter()
+        self._refresh_trend()
         self._render_events(self.repository.recent_events(15))
         self._render_tunnel()
+
+    def _refresh_account_filter(self) -> None:
+        accounts = self.repository.list_accounts()
+        signature = tuple((int(account["id"]), account["name"]) for account in accounts)
+        if signature == getattr(self, "_trend_accounts_signature", None):
+            return
+        self._trend_accounts_signature = signature
+        current = self.trend_account.currentData()
+        self.trend_account.blockSignals(True)
+        self.trend_account.clear()
+        self.trend_account.addItem("Tất cả tài khoản", None)
+        for account in accounts:
+            self.trend_account.addItem(account["name"], int(account["id"]))
+        index = self.trend_account.findData(current)
+        self.trend_account.setCurrentIndex(index if index >= 0 else 0)
+        self.trend_account.blockSignals(False)
+
+    def _refresh_trend(self, *_args) -> None:
+        days = int(self.trend_range.currentData() or 7)
+        self.trend_title.setText(f"Video đã đăng ({days} ngày gần nhất)")
+        trend = self.repository.posting_trend(days, self.trend_account.currentData())
+        self.chart.set_data(
+            [item["label"] for item in trend], [item["count"] for item in trend])
 
     def set_running(self, running: bool) -> None:
         label, kind = ("Đang hoạt động", "good") if running else ("Đã tạm dừng", "neutral")

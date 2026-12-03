@@ -14,6 +14,7 @@ from .settings import bundled_path
 from .tunnel import CloudflareQuickTunnel
 from .updater import CLOUDFLARED, YT_DLP, BinaryUpdater, UpdateDeferred
 from .websub import WebSubService
+from .youtube_notifications import YouTubeNotificationWatcher
 
 LOGGER = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ class Application:
         self.database.migrate()
         self.youtube = YouTubeService(self.database, self.settings)
         self.websub = WebSubService(self.database, self.settings, self.youtube)
+        self.youtube_notifications = YouTubeNotificationWatcher(
+            self.database, self.settings, self.youtube)
         self.pipeline = PipelineOrchestrator(self.database, self.settings)
         self.updater = BinaryUpdater(Path(self.settings.data_dir))
         self.tunnel = CloudflareQuickTunnel(
@@ -37,6 +40,7 @@ class Application:
             self.updater,
             event=lambda level, message: self.database.event(
                 None, level.upper(), message),
+            on_recovered=self._on_tunnel_recovered,
         )
         self.stop_event = threading.Event()
         self.websub_scheduler_thread: threading.Thread | None = None
@@ -51,17 +55,20 @@ class Application:
         was_running = self.is_running
         self._validate_channels_ready()
         self._prepare_binaries_before_start()
-        if self.settings.cloudflare_quick_tunnel:
-            self.tunnel.start()
+        # The local /health endpoint must be up before the tunnel health check.
+        self.websub.start()
         try:
+            if self.settings.cloudflare_quick_tunnel:
+                self.tunnel.start()
             self._validate_ready_to_start()
         except Exception:
+            self.websub.stop()
             if self.settings.cloudflare_quick_tunnel:
                 self.tunnel.stop()
             raise
         self.started = True
         self.stop_event.clear()
-        self.websub.start()
+        self.youtube_notifications.start()
         self.pipeline.start()
         if not self.websub_scheduler_thread or not self.websub_scheduler_thread.is_alive():
             self.websub_scheduler_thread = threading.Thread(
@@ -78,6 +85,7 @@ class Application:
         self.started = False
         self.stop_event.set()
         self.websub.stop()
+        self.youtube_notifications.stop()
         self.pipeline.pause()
         self.tunnel.stop()
         if self.websub_scheduler_thread:
@@ -105,6 +113,7 @@ class Application:
         self.started = False
         self.stop_event.set()
         self.websub.stop()
+        self.youtube_notifications.stop()
         self.pipeline.stop()
         self.tunnel.stop()
         if self.websub_scheduler_thread:
@@ -133,6 +142,20 @@ class Application:
         self.websub.stop()
         self.websub.start()
         self._start_websub_subscribe_thread(force=True)
+
+    def _on_tunnel_recovered(self) -> None:
+        """Quick tunnel changed URL: resubscribe WebSub to the new callback."""
+        if self.started:
+            self._start_websub_subscribe_thread(force=True)
+
+    def refresh_youtube_notification_watch(self) -> None:
+        """Apply the notification fast-path toggle without restarting the app."""
+        if not self.started:
+            return
+        if self.settings.youtube_notification_watch:
+            self.youtube_notifications.start()
+        else:
+            self.youtube_notifications.stop()
 
     def refresh_websub_subscriptions(self, force: bool = False) -> None:
         """Subscribe newly added/reactivated channels without restarting the app."""

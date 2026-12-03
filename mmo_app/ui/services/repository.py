@@ -5,7 +5,11 @@ import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from PySide6.QtCore import QDateTime, QTimeZone
+
 from ...database import Database, utc_now
+from ...region_timezones import region_timezone
+from ...services import normalize_post_weekdays, normalize_skip_hours
 
 
 VIDEO_STATUS_LABELS = {
@@ -55,6 +59,20 @@ def format_local_time(value: Any, include_date: bool = True) -> str:
         parsed = parsed.replace(tzinfo=timezone.utc)
     local = parsed.astimezone(LOCAL_TZ)
     return local.strftime("%Y-%m-%d %H:%M:%S" if include_date else "%H:%M:%S")
+
+
+def format_region_time(value: Any, region: str, include_date: bool = True) -> str:
+    """Convert a stored UTC ISO timestamp to the account region's timezone."""
+    zone_id = region_timezone(region)
+    parsed = _parse_utc(value)
+    if not zone_id or parsed is None:
+        return ""
+    zone = QTimeZone(zone_id.encode())
+    if not zone.isValid():
+        return ""
+    moment = QDateTime.fromMSecsSinceEpoch(int(parsed.timestamp() * 1000), zone)
+    fmt = "yyyy-MM-dd HH:mm:ss" if include_date else "HH:mm:ss"
+    return f"{moment.toString(fmt)} ({region.strip().upper()})"
 
 
 def _parse_utc(value: Any) -> datetime | None:
@@ -229,7 +247,7 @@ class UIRepository:
                     title = row["title"] or row["youtube_video_id"] or "Không rõ video"
                     channel = row["channel_title"] or row["channel_id"] or ""
                     if str(row["channel_id"] or "").startswith("test_account_"):
-                        channel = "Test video"
+                        channel = ""
                     account = ""
                     if kind == "upload":
                         try:
@@ -293,18 +311,21 @@ class UIRepository:
             "pending_uploads": int(pending_uploads),
         }
 
-    def posting_trend(self, days: int = 7) -> list[dict[str, Any]]:
+    def posting_trend(self, days: int = 7,
+                      account_id: int | None = None) -> list[dict[str, Any]]:
         start = _iso_day(days - 1)
-        with self.database.connect() as connection:
-            rows = connection.execute(
-                """SELECT substr(datetime(posted_at,'+7 hours'),1,10) AS day,
+        query = """SELECT substr(datetime(posted_at,'+7 hours'),1,10) AS day,
                           COUNT(*) AS count
                    FROM upload_tasks
                    WHERE posted_at IS NOT NULL
-                     AND substr(datetime(posted_at,'+7 hours'),1,10) >= ?
-                   GROUP BY day""",
-                (start,),
-            ).fetchall()
+                     AND substr(datetime(posted_at,'+7 hours'),1,10) >= ?"""
+        params: list[Any] = [start]
+        if account_id is not None:
+            query += " AND account_id=?"
+            params.append(int(account_id))
+        query += " GROUP BY day"
+        with self.database.connect() as connection:
+            rows = connection.execute(query, params).fetchall()
         counts = {row["day"]: int(row["count"]) for row in rows}
         result = []
         for index in range(days - 1, -1, -1):
@@ -349,6 +370,8 @@ class UIRepository:
         ai_api_key: str = "",
         ai_model: str = "",
         ai_system_prompt: str = "",
+        trim_start_seconds: int = 0,
+        trim_end_seconds: int = 0,
     ) -> int:
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -357,14 +380,16 @@ class UIRepository:
                      speed,zoom_width_percent,zoom_height_percent,
                      caption_mode,caption_text,output_dir,notification_sound,
                      split_enabled,overlay_enabled,background_path,publish_enabled,
-                     ai_api_url,ai_api_key,ai_model,ai_system_prompt)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     ai_api_url,ai_api_key,ai_model,ai_system_prompt,
+                     trim_start_seconds,trim_end_seconds)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, output_dir, notification_sound,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
-                 ai_api_url, ai_api_key, ai_model, ai_system_prompt),
+                 ai_api_url, ai_api_key, ai_model, ai_system_prompt,
+                 max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds))),
             )
             return int(cursor.lastrowid)
 
@@ -400,6 +425,8 @@ class UIRepository:
         ai_model: str = "",
         ai_system_prompt: str = "",
         region: str = "",
+        trim_start_seconds: int = 0,
+        trim_end_seconds: int = 0,
     ) -> None:
         with self.database.connect() as connection:
             connection.execute(
@@ -408,14 +435,17 @@ class UIRepository:
                        speed=?,zoom_width_percent=?,zoom_height_percent=?,
                        caption_mode=?,caption_text=?,output_dir=?,notification_sound=?,
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
-                       ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?
+                       ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?,
+                       trim_start_seconds=?,trim_end_seconds=?
                    WHERE id=?""",
                 (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, output_dir, notification_sound,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
-                 ai_api_url, ai_api_key, ai_model, ai_system_prompt, region, account_id),
+                 ai_api_url, ai_api_key, ai_model, ai_system_prompt, region,
+                 max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
+                 account_id),
             )
 
     def any_account_publish_enabled(self) -> bool:
@@ -430,9 +460,19 @@ class UIRepository:
             rows = connection.execute(
                 """SELECT c.id, c.channel_id, c.title, c.source_url, c.active,
                           c.subscription_status, c.last_checked_at,
-                          s.segment_seconds, a.name AS account_name, a.id AS account_id,
+                          s.segment_seconds, s.speed AS route_speed,
+                          s.video_type AS video_type,
+                          s.skip_hours,
+                          s.post_weekdays,
+                          s.follow_account, s.zoom_width_percent AS route_zoom_width,
+                          s.zoom_height_percent AS route_zoom_height,
+                          s.trim_start_seconds AS route_trim_start,
+                          s.trim_end_seconds AS route_trim_end,
+                          a.name AS account_name, a.id AS account_id,
                           a.speed AS account_speed, a.zoom_width_percent AS account_zoom_width,
-                          a.zoom_height_percent AS account_zoom_height
+                          a.zoom_height_percent AS account_zoom_height,
+                          a.trim_start_seconds AS account_trim_start,
+                          a.trim_end_seconds AS account_trim_end
                    FROM channels c
                    LEFT JOIN channel_route_sources s ON s.channel_id = c.channel_id
                    LEFT JOIN channel_routes r ON r.id = s.route_id
@@ -448,7 +488,24 @@ class UIRepository:
         source_url: str,
         account_id: int,
         segment_seconds: int | None = None,
+        video_type: str = "all",
+        speed: float = 0.0,
+        follow_account: bool = True,
+        zoom_width_percent: int = 100,
+        zoom_height_percent: int = 100,
+        trim_start_seconds: int = 0,
+        trim_end_seconds: int = 0,
+        skip_hours: str = "",
+        post_weekdays: str = "",
     ) -> None:
+        video_type = video_type if video_type in {"all", "long", "short"} else "all"
+        speed = max(0.0, min(4.0, float(speed or 0)))
+        zoom_width_percent = max(0, min(300, int(zoom_width_percent)))
+        zoom_height_percent = max(0, min(300, int(zoom_height_percent)))
+        trim_start_seconds = max(0, int(trim_start_seconds))
+        trim_end_seconds = max(0, int(trim_end_seconds))
+        skip_hours = normalize_skip_hours(skip_hours)
+        post_weekdays = normalize_post_weekdays(post_weekdays)
         with self.database.connect() as connection:
             connection.execute(
                 """INSERT INTO channels(channel_id,title,source_url,active)
@@ -476,13 +533,28 @@ class UIRepository:
                     ).lastrowid
                 )
             connection.execute(
-                """INSERT INTO channel_route_sources(route_id,channel_id,source_url,segment_seconds,zoom_percent,speed,background_path)
-                   VALUES (?,?,?,?,100,1.0,'')
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,segment_seconds,zoom_percent,
+                     speed,background_path,video_type,follow_account,
+                     zoom_width_percent,zoom_height_percent,
+                     trim_start_seconds,trim_end_seconds,skip_hours,post_weekdays)
+                   VALUES (?,?,?,?,100,?,'',?,?,?,?,?,?,?,?)
                    ON CONFLICT(channel_id) DO UPDATE SET
                      route_id=excluded.route_id,
                      source_url=excluded.source_url,
-                     segment_seconds=COALESCE(excluded.segment_seconds, channel_route_sources.segment_seconds)""",
-                (route_id, channel_id, source_url, segment_seconds),
+                     segment_seconds=COALESCE(excluded.segment_seconds, channel_route_sources.segment_seconds),
+                     speed=excluded.speed,
+                     video_type=excluded.video_type,
+                     follow_account=excluded.follow_account,
+                     zoom_width_percent=excluded.zoom_width_percent,
+                     zoom_height_percent=excluded.zoom_height_percent,
+                     trim_start_seconds=excluded.trim_start_seconds,
+                     trim_end_seconds=excluded.trim_end_seconds,
+                     skip_hours=excluded.skip_hours,
+                     post_weekdays=excluded.post_weekdays""",
+                (route_id, channel_id, source_url, segment_seconds, speed, video_type,
+                 1 if follow_account else 0, zoom_width_percent, zoom_height_percent,
+                 trim_start_seconds, trim_end_seconds, skip_hours, post_weekdays),
             )
 
     def update_channel_account(self, channel_id: str, account_id: int) -> None:
@@ -510,8 +582,9 @@ class UIRepository:
                 "SELECT route_id FROM channel_route_sources WHERE channel_id=?", (channel_id,)
             ).fetchone()
             connection.execute(
-                """INSERT INTO channel_route_sources(route_id,channel_id,source_url)
-                   VALUES (?,?,?)
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,speed,video_type)
+                   VALUES (?,?,?,0,'all')
                    ON CONFLICT(channel_id) DO UPDATE SET route_id=excluded.route_id""",
                 (route_id, channel_id, channel["source_url"] or ""),
             )
@@ -521,6 +594,37 @@ class UIRepository:
                          SELECT 1 FROM channel_route_sources WHERE route_id=?)""",
                     (int(old["route_id"]), int(old["route_id"])),
                 )
+
+    def update_channel_settings(self, channel_id: str, account_id: int,
+                                video_type: str = "all", speed: float = 0.0,
+                                follow_account: bool = True,
+                                zoom_width_percent: int = 100,
+                                zoom_height_percent: int = 100,
+                                trim_start_seconds: int = 0,
+                                trim_end_seconds: int = 0,
+                                skip_hours: str = "",
+                                post_weekdays: str = "") -> None:
+        self.update_channel_account(channel_id, account_id)
+        video_type = video_type if video_type in {"all", "long", "short"} else "all"
+        speed = max(0.0, min(4.0, float(speed or 0)))
+        zoom_width_percent = max(0, min(300, int(zoom_width_percent)))
+        zoom_height_percent = max(0, min(300, int(zoom_height_percent)))
+        trim_start_seconds = max(0, int(trim_start_seconds))
+        trim_end_seconds = max(0, int(trim_end_seconds))
+        skip_hours = normalize_skip_hours(skip_hours)
+        post_weekdays = normalize_post_weekdays(post_weekdays)
+        with self.database.connect() as connection:
+            connection.execute(
+                """UPDATE channel_route_sources SET video_type=?, speed=?,
+                     follow_account=?, zoom_width_percent=?, zoom_height_percent=?,
+                     trim_start_seconds=?, trim_end_seconds=?, skip_hours=?,
+                     post_weekdays=?
+                   WHERE channel_id=?""",
+                (video_type, speed, 1 if follow_account else 0,
+                 zoom_width_percent, zoom_height_percent,
+                 trim_start_seconds, trim_end_seconds, skip_hours,
+                 post_weekdays, channel_id),
+            )
 
     def delete_channel(self, channel_id: str) -> None:
         with self.database.connect() as connection:
@@ -695,20 +799,40 @@ class UIRepository:
         self,
         level: str | None = None,
         search: str | None = None,
+        account_id: int | None = None,
         limit: int = 500,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if level:
-            clauses.append("level = ?")
+            clauses.append("e.level = ?")
             params.append(level.upper())
         if search:
-            clauses.append("message LIKE ?")
+            clauses.append("e.message LIKE ?")
             params.append(f"%{search}%")
+        if account_id:
+            clauses.append("COALESCE(ut.id, tt.id, rt.id) = ?")
+            params.append(account_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        query = f"""SELECT id, job_id, level, message, created_at
-                   FROM job_events {where}
-                   ORDER BY id DESC LIMIT ?"""
+        # Account for a log line: upload task account, then test account,
+        # then the account routed to the video's YouTube channel.
+        query = f"""SELECT e.id, e.job_id, e.level, e.message, e.created_at,
+                          COALESCE(ut.name, tt.name, rt.name) AS account_name,
+                          COALESCE(ut.id, tt.id, rt.id) AS account_id,
+                          COALESCE(ut.region, tt.region, rt.region) AS account_region
+                   FROM job_events e
+                   LEFT JOIN jobs j ON j.id = e.job_id
+                   LEFT JOIN media_items m ON m.id = j.media_item_id
+                   LEFT JOIN upload_tasks u ON u.id = CASE WHEN json_valid(j.payload)
+                        THEN json_extract(j.payload, '$.task_id') END
+                   LEFT JOIN tiktok_accounts ut ON ut.id = u.account_id
+                   LEFT JOIN tiktok_accounts tt ON tt.id = CASE WHEN json_valid(j.payload)
+                        THEN json_extract(j.payload, '$.test_account_id') END
+                   LEFT JOIN channel_route_sources s ON s.channel_id = m.channel_id
+                   LEFT JOIN channel_routes r ON r.id = s.route_id AND r.active = 1
+                   LEFT JOIN tiktok_accounts rt ON rt.id = r.account_id
+                   {where}
+                   ORDER BY e.id DESC LIMIT ?"""
         params.append(limit)
         with self.database.connect() as connection:
             rows = connection.execute(query, params).fetchall()

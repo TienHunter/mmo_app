@@ -29,7 +29,8 @@ from ...regions import COUNTRIES, region_display
 class AccountDialog(QDialog):
     """Collect one TikTok account, including its processing and posting rules."""
 
-    def __init__(self, account: dict | None = None, defaults: dict | None = None, parent=None):
+    def __init__(self, account: dict | None = None, defaults: dict | None = None,
+                 parent=None, gpm_profiles: list[dict] | None = None):
         super().__init__(parent)
         defaults = defaults or {}
         self._account = account or {}
@@ -73,9 +74,25 @@ class AccountDialog(QDialog):
         self.name.setPlaceholderText("Ví dụ: TikTok Review Phim")
         account_form.addRow("Tên kênh TikTok", self.name)
 
-        self.gpm_profile_id = QLineEdit()
-        self.gpm_profile_id.setPlaceholderText("ID profile trong GPM Login")
-        account_form.addRow("GPM Profile ID", self.gpm_profile_id)
+        self.gpm_profile_id = QComboBox()
+        self.gpm_profile_id.setEditable(True)
+        self.gpm_profile_id.setInsertPolicy(QComboBox.NoInsert)
+        self.gpm_profile_id.setMaxVisibleItems(15)
+        for profile in gpm_profiles or []:
+            profile_id = str(profile.get("id") or "").strip()
+            if not profile_id:
+                continue
+            profile_name = str(profile.get("name") or "").strip() or "(không tên)"
+            self.gpm_profile_id.addItem(
+                f"{profile_name} — {profile_id}", profile_id)
+        self.gpm_profile_id.setCurrentIndex(-1)
+        if self.gpm_profile_id.lineEdit():
+            self.gpm_profile_id.lineEdit().setPlaceholderText(
+                "Chọn profile GPM có sẵn hoặc dán ID")
+        self.gpm_profile_id.setToolTip(
+            "Chọn profile đã tải ở tab GPM Profile hoặc Cài đặt; "
+            "có thể dán ID trực tiếp.")
+        account_form.addRow("GPM Profile", self.gpm_profile_id)
 
         self.region = QComboBox()
         self.region.setEditable(True)
@@ -148,6 +165,27 @@ class AccountDialog(QDialog):
         zoom_layout.addStretch()
         processing_form.addRow("Zoom", zoom_row)
 
+        trim_row = QWidget()
+        trim_layout = QHBoxLayout(trim_row)
+        trim_layout.setContentsMargins(0, 0, 0, 0)
+        self.trim_start = QSpinBox()
+        self.trim_start.setRange(0, 86400)
+        self.trim_start.setSuffix(" giây")
+        self.trim_start.setValue(int(defaults.get("trim_start_seconds") or 0))
+        self.trim_end = QSpinBox()
+        self.trim_end.setRange(0, 86400)
+        self.trim_end.setSuffix(" giây")
+        self.trim_end.setValue(int(defaults.get("trim_end_seconds") or 0))
+        trim_row.setToolTip(
+            "Cắt bỏ phần đầu/cuối video gốc trước khi áp tốc độ và chia phần; "
+            "0 = giữ nguyên.")
+        trim_layout.addWidget(QLabel("Đầu"))
+        trim_layout.addWidget(self.trim_start)
+        trim_layout.addWidget(QLabel("Cuối"))
+        trim_layout.addWidget(self.trim_end)
+        trim_layout.addStretch()
+        processing_form.addRow("Bỏ đầu/cuối", trim_row)
+
         self.split_enabled = QCheckBox("Cắt video thành nhiều phần theo mốc thời lượng")
         self.split_enabled.setChecked(bool(defaults.get("split_enabled", True)))
         processing_form.addRow("", self.split_enabled)
@@ -189,7 +227,14 @@ class AccountDialog(QDialog):
 
         if account:
             self.name.setText(account.get("name") or "")
-            self.gpm_profile_id.setText(account.get("gpm_profile_id") or "")
+            saved_profile = str(account.get("gpm_profile_id") or "").strip()
+            profile_index = (
+                self.gpm_profile_id.findData(saved_profile)
+                if saved_profile else -1)
+            if profile_index >= 0:
+                self.gpm_profile_id.setCurrentIndex(profile_index)
+            else:
+                self.gpm_profile_id.setEditText(saved_profile)
             region = str(account.get("region") or "").upper()
             region_index = self.region.findData(region) if region else 0
             if region_index >= 0:
@@ -201,6 +246,8 @@ class AccountDialog(QDialog):
             self.speed.setValue(float(account.get("speed") or 1.0))
             self.zoom_width.setValue(int(account.get("zoom_width_percent") or 100))
             self.zoom_height.setValue(int(account.get("zoom_height_percent") or 100))
+            self.trim_start.setValue(int(account.get("trim_start_seconds") or 0))
+            self.trim_end.setValue(int(account.get("trim_end_seconds") or 0))
             split_enabled = account.get("split_enabled")
             self.split_enabled.setChecked(
                 bool(split_enabled) if split_enabled is not None
@@ -219,9 +266,17 @@ class AccountDialog(QDialog):
             self.output_dir.setText(account.get("output_dir") or "")
             self.notification_sound.setText(account.get("notification_sound") or "")
 
-        # Add/duplicate starts with a fresh GPM profile id; edit keeps the saved one.
-        if not self.gpm_profile_id.text().strip():
-            self.gpm_profile_id.setText(str(uuid.uuid4()))
+        # Known profiles: the user picks one. Without any profile list, keep the
+        # old behaviour of a fresh uuid so adding accounts still works offline.
+        if not self._gpm_profile_value() and not self.gpm_profile_id.count():
+            self.gpm_profile_id.setEditText(str(uuid.uuid4()))
+
+    def _gpm_profile_value(self) -> str:
+        text = self.gpm_profile_id.currentText().strip()
+        index = self.gpm_profile_id.findText(text, Qt.MatchFixedString)
+        if index >= 0:
+            return str(self.gpm_profile_id.itemData(index) or "").strip()
+        return text
 
     def _path_row(self, edit: QLineEdit, kind: str) -> QWidget:
         row = QWidget()
@@ -252,7 +307,7 @@ class AccountDialog(QDialog):
         if not name:
             self.name.setFocus()
             return
-        if not self.gpm_profile_id.text().strip():
+        if not self._gpm_profile_value():
             self.gpm_profile_id.setFocus()
             return
         region = self._region_code()
@@ -284,13 +339,15 @@ class AccountDialog(QDialog):
             "name": self.name.text().strip(),
             "mode": "gpm",
             "endpoint": "",
-            "gpm_profile_id": self.gpm_profile_id.text().strip(),
+            "gpm_profile_id": self._gpm_profile_value(),
             "region": self._region_code() or "",
             "hashtags": self.hashtags.text().strip(),
             "daily_limit": self.daily_limit.value(),
             "speed": self.speed.value(),
             "zoom_width_percent": self.zoom_width.value(),
             "zoom_height_percent": self.zoom_height.value(),
+            "trim_start_seconds": self.trim_start.value(),
+            "trim_end_seconds": self.trim_end.value(),
             "split_enabled": self.split_enabled.isChecked(),
             "overlay_enabled": self.overlay_enabled.isChecked(),
             "background_path": self.background_path.text().strip(),
