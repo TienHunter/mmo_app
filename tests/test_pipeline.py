@@ -7,6 +7,8 @@ import time
 import hashlib
 from datetime import datetime, timedelta, timezone
 import json
+import os
+import sqlite3
 import sys
 import types
 import threading
@@ -21,6 +23,7 @@ from mmo_app.database import Database
 from mmo_app.desktop import Desktop
 from mmo_app.regions import COUNTRIES, region_display
 from mmo_app.reporting import build_pipeline_report_rows, export_pipeline_report
+from mmo_app.resources import ResourceMonitor
 from mmo_app import services
 from mmo_app.services import DownloadHandler, GpmLoginClient, ManualAction, PipelineOrchestrator, ProcessHandler, TikTokBrowserOutOfMemory, UploadHandler, YouTubeService
 from mmo_app.settings import DEFAULT_GPM_API_URL, Settings
@@ -36,8 +39,29 @@ from mmo_app.updater import (
 from mmo_app.ui.pages.channels_page import (
     DEFAULT_COLUMN_WIDTHS, column_widths_from_setting, sort_channel_rows)
 from mmo_app.ui.main_window import clamp_window_geometry
-from mmo_app.ui.services.repository import UIRepository, format_local_time
+from mmo_app.ui.services.repository import (
+    UIRepository,
+    format_local_time,
+    format_region_time,
+)
 from mmo_app.websub import WebSubService
+from mmo_app import youtube_notifications
+from mmo_app.youtube_notifications import (
+    YouTubeNotificationWatcher,
+    parse_youtube_toast,
+    title_matches,
+    toast_target,
+)
+
+
+def _toast_payload(channel: str, title: str, launch_tail: str) -> bytes:
+    launch = f"0|0|Default|Browser.X|0|https://www.youtube.com/|p#https://www.youtube.com/#1{launch_tail}"
+    return (
+        f'<toast launch="{launch}"><visual><binding template="ToastGeneric">'
+        f"<text>{channel}</text><text>{title}</text>"
+        f'<text placement="attribution">www.youtube.com</text>'
+        f"</binding></visual></toast>"
+    ).encode("utf-8")
 
 
 class PipelineDatabaseTests(unittest.TestCase):
@@ -203,6 +227,8 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertIn("-f", download_args)
         self.assertIn("--print", download_args)
         self.assertIn("after_move:filepath", download_args)
+        # Windows cp1252 stdout garbles non-ASCII paths; force UTF-8.
+        self.assertEqual("utf-8", download_args[download_args.index("--encoding") + 1])
         with self.db.connect() as connection:
             status = connection.execute(
                 "SELECT status FROM media_items WHERE id=?", (media_id,)
@@ -336,6 +362,100 @@ class PipelineDatabaseTests(unittest.TestCase):
             self.assertEqual({"node": {}}, DownloadHandler.js_runtime_options())
         with mock.patch("mmo_app.services.shutil.which", return_value=None):
             self.assertEqual({}, DownloadHandler.js_runtime_options())
+
+    def test_video_kind_classifies_shorts_and_long_videos(self):
+        self.assertEqual("short", services.video_kind(30, (1080, 1920)))
+        self.assertEqual("short", services.video_kind(180, (1080, 1080)))
+        self.assertEqual("long", services.video_kind(181, (1080, 1920)))
+        self.assertEqual("long", services.video_kind(30, (1920, 1080)))
+        self.assertEqual("long", services.video_kind(None, (1080, 1920)))
+
+    def test_elapsed_duration_is_formatted_for_logs(self):
+        self.assertEqual("0 giây", services.format_elapsed_seconds(0))
+        self.assertEqual("45 giây", services.format_elapsed_seconds(45.4))
+        self.assertEqual("2 phút 5 giây", services.format_elapsed_seconds(125))
+        self.assertEqual("1 giờ 2 phút", services.format_elapsed_seconds(3720))
+
+    def test_table_sort_rows_uses_numeric_aware_column_text(self):
+        from mmo_app.ui.components.table_sort import sort_rows
+        rows = [{"n": 10}, {"n": 2}, {"n": 100}]
+        text = lambda row, _column: row["n"]
+        self.assertEqual(
+            [2, 10, 100],
+            [row["n"] for row in sort_rows(rows, 0, False, text)])
+        self.assertEqual(
+            [100, 10, 2],
+            [row["n"] for row in sort_rows(rows, 0, True, text)])
+
+    def test_download_skips_video_when_channel_filter_does_not_match(self):
+        extract_calls = []
+
+        class FakeYoutubeDL:
+            def __init__(self, _options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def extract_info(self, _url, download=True):
+                extract_calls.append(download)
+                if download:
+                    raise AssertionError("Không được tải video khi bộ lọc kênh không khớp")
+                return {
+                    "id": "longfilter1", "title": "Long", "ext": "mp4",
+                    "duration": 600, "width": 1080, "height": 1920,
+                }
+
+            def prepare_filename(self, _info):
+                raise AssertionError("Không được chuẩn bị filename khi đã skip trước tải")
+
+        original_module = sys.modules.get("yt_dlp")
+        sys.modules["yt_dlp"] = types.SimpleNamespace(YoutubeDL=FakeYoutubeDL)
+        try:
+            with self.db.connect() as connection:
+                connection.execute("INSERT INTO channels(channel_id) VALUES ('UClong')")
+                account_id = connection.execute(
+                    "INSERT INTO tiktok_accounts(name) VALUES ('TikTok')").lastrowid
+                route_id = connection.execute(
+                    "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                    (account_id,)).lastrowid
+                connection.execute(
+                    """INSERT INTO channel_route_sources(
+                         route_id,channel_id,source_url,video_type)
+                       VALUES (?,?,?,'short')""",
+                    (route_id, "UClong", "https://youtube.com/@long"),
+                )
+                media_id = connection.execute(
+                    """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                       VALUES ('longfilter1','UClong','Long',
+                               'https://www.youtube.com/watch?v=longfilter1')"""
+                ).lastrowid
+                job_id = connection.execute(
+                    """INSERT INTO jobs(kind,media_item_id,idempotency_key,status)
+                       VALUES ('download',?,'download:longfilter1','leased')""",
+                    (media_id,),
+                ).lastrowid
+            DownloadHandler(self.db, self.settings).run(
+                {"id": job_id, "media_item_id": media_id})
+        finally:
+            if original_module is None:
+                sys.modules.pop("yt_dlp", None)
+            else:
+                sys.modules["yt_dlp"] = original_module
+
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT status,error_message FROM media_items WHERE id=?",
+                (media_id,)).fetchone()
+            process_jobs = connection.execute(
+                "SELECT COUNT(*) count FROM jobs WHERE kind='process'").fetchone()["count"]
+        self.assertEqual("skipped", media["status"])
+        self.assertIn("chỉ tải video short", media["error_message"])
+        self.assertEqual(0, process_jobs)
+        self.assertEqual([False], extract_calls)
 
     def test_download_skips_video_when_orientation_filter_does_not_match(self):
         self.settings.source_orientation_filter = "portrait"
@@ -676,14 +796,198 @@ class PipelineDatabaseTests(unittest.TestCase):
             ProcessHandler._route_uploads = original_route_uploads
 
         self.assertEqual(2, len(calls))
-        self.assertEqual((0.0, 315.0, 1, 2), calls[0])
-        self.assertAlmostEqual(315.0, calls[1][0], places=2)
-        self.assertAlmostEqual(285.0, calls[1][1], places=2)
+        self.assertEqual((0.0, 291.0, 1, 2), calls[0])
+        self.assertAlmostEqual(291.0, calls[1][0], places=2)
+        self.assertAlmostEqual(309.0, calls[1][1], places=2)
         with self.db.connect() as connection:
             messages = [row["message"] for row in connection.execute(
                 "SELECT message FROM job_events ORDER BY id").fetchall()]
         self.assertTrue(any("Xử lý xong phần 1/2" in message for message in messages))
         self.assertTrue(any("Xử lý xong phần 2/2" in message for message in messages))
+
+    def test_average_part_duration_caps_total_and_drops_tail(self):
+        self.settings.split_enabled = True
+        self.settings.split_average_seconds_by_parts = [150, 0, 0, 0]
+        source = Path(self.temp.name) / "source.mp4"
+        source.write_bytes(b"video")
+        youtube = YouTubeService(self.db, self.settings)
+        youtube.discover("avg00000001", "UCavg", "Average demo")
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "SELECT id FROM media_items WHERE youtube_video_id='avg00000001'"
+            ).fetchone()["id"]
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'downloaded',?)",
+                (media_id, str(source))).lastrowid
+            job = {"id": 1, "media_item_id": media_id,
+                   "payload": json.dumps({"artifact_id": artifact_id})}
+        calls = []
+        original_duration = ProcessHandler._duration
+        original_render = ProcessHandler._render
+        original_route_uploads = ProcessHandler._route_uploads
+        try:
+            ProcessHandler._duration = lambda _handler, _source: 420.0
+
+            def fake_render(handler, _source, destination, start, length,
+                            title="", part=1, total_parts=1, options=None):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"rendered")
+                calls.append((start, length, part, total_parts))
+
+            ProcessHandler._render = fake_render
+            ProcessHandler._route_uploads = lambda *_args, **_kwargs: None
+            ProcessHandler(self.db, self.settings).run(job)
+        finally:
+            ProcessHandler._duration = original_duration
+            ProcessHandler._render = original_render
+            ProcessHandler._route_uploads = original_route_uploads
+
+        self.assertEqual(2, len(calls))
+        self.assertAlmostEqual(145.5, calls[0][1], places=2)
+        self.assertAlmostEqual(154.5, calls[1][1], places=2)
+        self.assertAlmostEqual(300.0, sum(call[1] for call in calls), places=2)
+        with self.db.connect() as connection:
+            messages = [row["message"] for row in connection.execute(
+                "SELECT message FROM job_events ORDER BY id").fetchall()]
+        self.assertTrue(any("bỏ 120.0s cuối video" in message for message in messages))
+        self.assertTrue(any("giới hạn trung bình=300.0s" in message for message in messages))
+
+    def test_account_trim_removes_head_and_tail_before_split(self):
+        source = Path(self.temp.name) / "source.mp4"
+        source.write_bytes(b"video")
+        youtube = YouTubeService(self.db, self.settings)
+        youtube.discover("trim0000001", "UCtrim", "Trim demo")
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "SELECT id FROM media_items WHERE youtube_video_id='trim0000001'").fetchone()["id"]
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'downloaded',?)",
+                (media_id, str(source))).lastrowid
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,trim_start_seconds,trim_end_seconds) VALUES ('Trim',10,20)"
+            ).lastrowid
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCtrim')")
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)", (account_id,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) VALUES (?,?,?)",
+                (route_id, "UCtrim", "https://youtube.com/@trim"))
+            job = {"id": 1, "media_item_id": media_id, "payload": json.dumps({"artifact_id": artifact_id})}
+        options = ProcessHandler(self.db, self.settings)._processing_options("UCtrim")
+        self.assertEqual((10, 20), (options.trim_start_seconds, options.trim_end_seconds))
+        calls = []
+        original_duration = ProcessHandler._duration
+        original_render = ProcessHandler._render
+        original_route_uploads = ProcessHandler._route_uploads
+        try:
+            ProcessHandler._duration = lambda _handler, _source: 600.0
+
+            def fake_render(handler, _source, destination, start, length, title="", part=1, total_parts=1, options=None):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"rendered")
+                calls.append((start, length, part, total_parts))
+
+            ProcessHandler._render = fake_render
+            ProcessHandler._route_uploads = lambda *_args, **_kwargs: None
+            ProcessHandler(self.db, self.settings).run(job)
+        finally:
+            ProcessHandler._duration = original_duration
+            ProcessHandler._render = original_render
+            ProcessHandler._route_uploads = original_route_uploads
+        self.assertEqual(3, len(calls))
+        self.assertAlmostEqual(10.0, calls[0][0], places=2)
+        self.assertAlmostEqual(184.3, calls[0][1], places=2)
+        self.assertAlmostEqual(194.3, calls[1][0], places=2)
+        self.assertAlmostEqual(199.5, calls[1][1], places=2)
+        self.assertAlmostEqual(393.8, calls[2][0], places=2)
+        self.assertAlmostEqual(186.2, calls[2][1], places=2)
+
+    def test_youtube_notification_toast_parsing_and_title_match(self):
+        channel_id = "UC" + "a" * 22
+        payload = _toast_payload("Kênh Demo", "Video mới nhất", channel_id)
+        self.assertEqual(
+            ("Kênh Demo", "Video mới nhất", f"0|0|Default|Browser.X|0|https://www.youtube.com/|p#https://www.youtube.com/#1{channel_id}"),
+            parse_youtube_toast(payload),
+        )
+        self.assertEqual(("channel", channel_id), toast_target(parse_youtube_toast(payload)[2]))
+        video_payload = _toast_payload("Kênh Demo", "Video", "abcdefghijk")
+        self.assertEqual(
+            ("video", "abcdefghijk"),
+            toast_target(parse_youtube_toast(video_payload)[2]),
+        )
+        self.assertTrue(title_matches("Video mới nhấ", "Video mới nhất của tôi"))
+        self.assertFalse(title_matches("Video", "Video khác hoàn toàn"))
+
+    def test_youtube_notification_watcher_ingests_followed_channel_only(self):
+        channel_id = "UC" + "a" * 22
+        with self.db.connect() as connection:
+            connection.execute(
+                "INSERT INTO channels(channel_id,title,active) VALUES (?,?,1)",
+                (channel_id, "Kênh Theo Dõi"))
+        youtube = YouTubeService(self.db, self.settings)
+        watcher = YouTubeNotificationWatcher(self.db, self.settings, youtube)
+
+        def unexpected_resolve(_video_id):
+            raise AssertionError("Không được gọi mạng cho kênh không theo dõi")
+
+        watcher._resolve_video = unexpected_resolve
+        self.assertFalse(watcher.handle_payload(
+            _toast_payload("Kênh Khác", "Video lạ", "abcdefghijk")))
+
+        watcher._resolve_video = lambda _video_id: ("Tên video đầy đủ", channel_id, "", "")
+        payload = _toast_payload("Kênh Theo Dõi", "Tên video", "abcdefghijk")
+        self.assertTrue(watcher.handle_payload(payload))
+        self.assertFalse(watcher.handle_payload(payload))
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT title,channel_id FROM media_items WHERE youtube_video_id='abcdefghijk'"
+            ).fetchone()
+            jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual(("Tên video đầy đủ", channel_id), (media["title"], media["channel_id"]))
+        self.assertEqual(1, jobs)
+
+        watcher._find_channel_video = lambda _channel_id, _title: ("zyxwvutsrqp", "Video thứ hai", "")
+        self.assertTrue(watcher.handle_payload(
+            _toast_payload("Kênh Theo Dõi", "Video thứ ha", channel_id)))
+        with self.db.connect() as connection:
+            second = connection.execute(
+                "SELECT title FROM media_items WHERE youtube_video_id='zyxwvutsrqp'").fetchone()
+        self.assertEqual("Video thứ hai", second["title"])
+
+    def test_youtube_notification_poll_reads_new_toasts_once(self):
+        channel_id = "UC" + "a" * 22
+        with self.db.connect() as connection:
+            connection.execute(
+                "INSERT INTO channels(channel_id,title,active) VALUES (?,?,1)",
+                (channel_id, "Kênh Theo Dõi"))
+        path = Path(self.temp.name) / "wpndatabase.db"
+        arrival = youtube_notifications.filetime_now() + 10_000_000
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "CREATE TABLE Notification(Payload BLOB, ArrivalTime INTEGER)")
+            connection.execute(
+                "INSERT INTO Notification VALUES (?,?)",
+                (_toast_payload("Kênh Theo Dõi", "Video mới", "abcdefghijk"), arrival))
+            connection.execute(
+                "INSERT INTO Notification VALUES (?,?)",
+                (b"<toast><text>Other app</text></toast>", arrival + 1))
+            connection.execute(
+                "INSERT INTO Notification VALUES (?,?)",
+                (_toast_payload("Kênh Theo Dõi", "Video cũ", "zyxwvutsrqp"), arrival - 10_000_000))
+        connection.close()
+        watcher = YouTubeNotificationWatcher(
+            self.db, self.settings, YouTubeService(self.db, self.settings))
+        watcher.watermark = arrival - 1
+        watcher._resolve_video = lambda _video_id: ("Video mới đầy đủ", channel_id, "", "")
+        with mock.patch.object(
+                youtube_notifications, "notification_database_path", return_value=path):
+            self.assertEqual(1, watcher.poll_once())
+            self.assertEqual(0, watcher.poll_once())
+        with self.db.connect() as connection:
+            ids = [row["youtube_video_id"] for row in connection.execute(
+                "SELECT youtube_video_id FROM media_items ORDER BY id")]
+        self.assertEqual(["abcdefghijk"], ids)
 
     def test_account_split_disabled_forces_single_part(self):
         self.settings.split_enabled = True
@@ -742,7 +1046,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             YouTubeService.video_id_from_url("https://www.youtube.com/watch?v=short")
 
-    def test_queue_test_video_creates_download_job_for_account(self):
+    def test_video_link_creates_download_job_for_account(self):
         with self.db.connect() as connection:
             account_id = connection.execute(
                 "INSERT INTO tiktok_accounts(name) VALUES ('Test account')").lastrowid
@@ -750,8 +1054,17 @@ class PipelineDatabaseTests(unittest.TestCase):
         try:
             YouTubeService.resolve_video_url = lambda _self, _url: (
                 "dQw4w9WgXcQ", "Test video title", "UCtestchannel")
-            media_id = YouTubeService(self.db, self.settings).queue_test_video(
+            media_id = YouTubeService(self.db, self.settings).queue_video_link(
                 "https://youtu.be/dQw4w9WgXcQ", account_id)
+            # Re-adding the same link repairs a placeholder channel.
+            with self.db.connect() as connection:
+                connection.execute(
+                    "UPDATE media_items SET channel_id='test_account_7' WHERE id=?",
+                    (media_id,))
+            self.assertEqual(
+                media_id,
+                YouTubeService(self.db, self.settings).queue_video_link(
+                    "https://youtu.be/dQw4w9WgXcQ", account_id))
         finally:
             YouTubeService.resolve_video_url = original
         with self.db.connect() as connection:
@@ -761,12 +1074,12 @@ class PipelineDatabaseTests(unittest.TestCase):
                 "SELECT * FROM jobs WHERE kind='download' ORDER BY id DESC LIMIT 1").fetchone()
         self.assertEqual("dQw4w9WgXcQ", media["youtube_video_id"])
         self.assertEqual("Test video title", media["title"])
-        self.assertEqual(f"test_account_{account_id}", media["channel_id"])
+        self.assertEqual("UCtestchannel", media["channel_id"])
         payload = json.loads(job["payload"])
         self.assertEqual(1, payload["is_test"])
         self.assertEqual(account_id, payload["test_account_id"])
 
-    def test_test_video_routes_to_selected_account_without_upload_job(self):
+    def test_video_link_routes_to_selected_account_without_upload_job(self):
         youtube = YouTubeService(self.db, self.settings)
         youtube.discover("test0000001", "UCtest", "Test route")
         with self.db.connect() as connection:
@@ -985,6 +1298,56 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual("Queue account", rows[0]["account_name"])
         self.assertTrue(rows[0]["created_at"])
 
+    def test_log_events_resolve_and_filter_by_tiktok_account(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,region) VALUES ('Log account','VN')").lastrowid
+            other_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,region) VALUES ('Other account','US')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('Log route',?)",
+                (account_id,)).lastrowid
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UClogs')")
+            connection.execute(
+                """INSERT INTO channel_route_sources(route_id,channel_id,source_url)
+                   VALUES (?,?,?)""",
+                (route_id, "UClogs", "https://youtube.com/@logs"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(youtube_video_id,channel_id,title)
+                   VALUES ('logs0000001','UClogs','Log video')"""
+            ).lastrowid
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'rendered','log_1.mp4')",
+                (media_id,)).lastrowid
+            task_id = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""", (media_id, artifact_id, other_id)).lastrowid
+        download_job = self.db.enqueue("download", media_id, "logs:download")
+        upload_job = self.db.enqueue(
+            "upload", media_id, "logs:upload", json.dumps({"task_id": task_id}))
+        self.db.event(download_job, "INFO", "download log")
+        self.db.event(upload_job, "INFO", "upload log")
+        repository = UIRepository(self.db)
+        by_message = {row["message"]: row for row in repository.list_events()}
+        self.assertEqual("Log account", by_message["download log"]["account_name"])
+        self.assertEqual(account_id, by_message["download log"]["account_id"])
+        self.assertEqual("VN", by_message["download log"]["account_region"])
+        self.assertEqual("Other account", by_message["upload log"]["account_name"])
+        self.assertEqual("US", by_message["upload log"]["account_region"])
+        filtered = repository.list_events(account_id=other_id)
+        self.assertEqual(["upload log"], [row["message"] for row in filtered])
+
+    def test_format_region_time_maps_account_region(self):
+        stamp = "2026-01-15T12:00:00+00:00"
+        self.assertEqual(
+            "2026-01-15 07:00:00 (US)", format_region_time(stamp, "US"))
+        self.assertEqual(
+            "2026-01-15 06:00:00 (MX)", format_region_time(stamp, "mx"))
+        self.assertEqual(
+            "2026-01-15 19:00:00 (VN)", format_region_time(stamp, "VN"))
+        self.assertEqual("", format_region_time(stamp, ""))
+        self.assertEqual("", format_region_time(stamp, "ZZ"))
+
     def test_pipeline_runs_downloads_in_parallel(self):
         self.settings.max_download_workers = 2
         self.settings.max_process_workers = 1
@@ -1083,7 +1446,7 @@ class PipelineDatabaseTests(unittest.TestCase):
                 "INSERT INTO tiktok_accounts(name) VALUES ('TikTok Test Log')").lastrowid
             media_id = connection.execute(
                 """INSERT INTO media_items(youtube_video_id,channel_id,title)
-                   VALUES ('testlog0001','test_account_9','Test Log')"""
+                   VALUES ('testlog0001','UCtestlog','Test Log')"""
             ).lastrowid
         self.db.enqueue(
             "download", media_id, "test:log",
@@ -1091,7 +1454,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         job = self.db.claim("test", ("download",))
         details = PipelineOrchestrator(self.db, self.settings)._job_details(job)
         self.assertIn("Tài khoản TikTok: TikTok Test Log", details)
-        self.assertIn("Kênh: Test video", details)
+        self.assertIn("Kênh: UCtestlog", details)
 
     def test_pipeline_activity_estimates_remaining_time(self):
         def stamp(seconds_ago: int) -> str:
@@ -1371,6 +1734,283 @@ class PipelineDatabaseTests(unittest.TestCase):
             Path("D:/out") / "Demo title_2.mp4",
             ProcessHandler.output_path(Path(options.output_dir), "Demo title", 2),
         )
+
+    def test_channel_speed_override_wins_and_empty_inherits_account(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCchanspeed')")
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,speed,zoom_width_percent,zoom_height_percent,
+                     trim_start_seconds,trim_end_seconds)
+                   VALUES ('TikTok',1.3,110,120,5,6)"""
+            ).lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,speed)
+                   VALUES (?,?,?,0)""",
+                (route_id, "UCchanspeed", "https://youtube.com/@chanspeed"),
+            )
+        handler = ProcessHandler(self.db, self.settings)
+        options = handler._processing_options("UCchanspeed")
+        self.assertEqual(1.3, options.speed)
+        self.assertEqual((110, 120), options.zoom_pair())
+        self.assertEqual((5, 6), (options.trim_start_seconds, options.trim_end_seconds))
+        with self.db.connect() as connection:
+            connection.execute(
+                """UPDATE channel_route_sources SET follow_account=0, speed=1.75,
+                     zoom_width_percent=90, zoom_height_percent=120,
+                     trim_start_seconds=2, trim_end_seconds=3
+                   WHERE channel_id='UCchanspeed'""")
+        options = handler._processing_options("UCchanspeed")
+        self.assertEqual(1.75, options.speed)
+        self.assertEqual((90, 120), options.zoom_pair())
+        self.assertEqual((2, 3), (options.trim_start_seconds, options.trim_end_seconds))
+
+    def test_channel_route_stores_video_filter_and_speed(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Filter')").lastrowid
+        repository = UIRepository(self.db)
+        repository.save_channel_route(
+            "UCfilters", "Filter channel", "https://youtube.com/@filters",
+            account_id, video_type="short", speed=1.25, follow_account=False,
+            zoom_width_percent=90, zoom_height_percent=115,
+            trim_start_seconds=2, trim_end_seconds=3,
+            skip_hours="22:00-06:00, 12:00-13:30",
+            post_weekdays=" 5, 1,5 ")
+        row = next(
+            channel for channel in repository.list_channels()
+            if channel["channel_id"] == "UCfilters")
+        self.assertEqual("short", row["video_type"])
+        self.assertEqual(1.25, row["route_speed"])
+        self.assertEqual(0, row["follow_account"])
+        self.assertEqual((90, 115), (row["route_zoom_width"], row["route_zoom_height"]))
+        self.assertEqual((2, 3), (row["route_trim_start"], row["route_trim_end"]))
+        self.assertEqual("22:00-06:00, 12:00-13:30", row["skip_hours"])
+        self.assertEqual("1,5", row["post_weekdays"])
+        repository.update_channel_settings(
+            "UCfilters", account_id, "long", 0, post_weekdays="0")
+        row = next(
+            channel for channel in repository.list_channels()
+            if channel["channel_id"] == "UCfilters")
+        self.assertEqual("long", row["video_type"])
+        self.assertEqual(0, row["route_speed"])
+        self.assertEqual(1, row["follow_account"])
+        self.assertEqual("0", row["post_weekdays"])
+
+    def test_skip_hours_parse_normalize_and_match_local_time(self):
+        self.assertEqual(
+            "22:00-06:00, 12:00-13:30",
+            services.normalize_skip_hours(" 22:00 - 06:00,12:00-13:30 "))
+        with self.assertRaises(ValueError):
+            services.normalize_skip_hours("25:00-06:00")
+        with self.assertRaises(ValueError):
+            services.normalize_skip_hours("10:00-10:00")
+        # 15:30 UTC = 22:30 UTC+7, inside the wrap-around range.
+        self.assertTrue(services.published_in_skip_hours(
+            "2026-12-02T15:30:00+00:00", "22:00-06:00"))
+        self.assertFalse(services.published_in_skip_hours(
+            "2026-12-02T04:00:00+00:00", "22:00-06:00"))
+        # 05:00 UTC = 12:00 UTC+7, start of the no-wrap range.
+        self.assertTrue(services.published_in_skip_hours(
+            "2026-12-02T05:00:00+00:00", "12:00-13:30"))
+
+    def test_post_weekdays_parse_normalize_and_match_local_time(self):
+        self.assertEqual("1,5", services.normalize_post_weekdays(" 5, 1,5 "))
+        self.assertEqual("", services.normalize_post_weekdays(""))
+        self.assertEqual("Thứ 3, Thứ 7", services.post_weekday_names("1,5"))
+        with self.assertRaises(ValueError):
+            services.normalize_post_weekdays("7")
+        with self.assertRaises(ValueError):
+            services.normalize_post_weekdays("thu2")
+        # 2026-12-02 is a Wednesday (weekday 2), 15:30 UTC = 22:30 UTC+7.
+        self.assertFalse(services.published_outside_post_weekdays(
+            "2026-12-02T15:30:00+00:00", "2"))
+        self.assertTrue(services.published_outside_post_weekdays(
+            "2026-12-02T15:30:00+00:00", "1,3"))
+        self.assertFalse(services.published_outside_post_weekdays(
+            "2026-12-02T15:30:00+00:00", ""))
+
+    def test_discover_skips_videos_published_outside_channel_weekdays(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCday')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Day')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,post_weekdays)
+                   VALUES (?,?,?,?)""",
+                (route_id, "UCday", "https://youtube.com/@day", "1"))
+        youtube = YouTubeService(self.db, self.settings)
+        self.assertTrue(youtube.discover(
+            "day00000001", "UCday", "Video thứ 4",
+            "2026-12-02T05:00:00+00:00"))
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT status,error_message FROM media_items WHERE youtube_video_id='day00000001'"
+            ).fetchone()
+            jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual("skipped", media["status"])
+        self.assertIn("Thứ 3", media["error_message"])
+        self.assertEqual(0, jobs)
+        self.assertTrue(youtube.discover(
+            "day00000002", "UCday", "Video thứ 3",
+            "2026-12-01T05:00:00+00:00"))
+        with self.db.connect() as connection:
+            jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual(1, jobs)
+
+    def test_posting_trend_filters_by_account(self):
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Trend')").lastrowid
+            artifacts = [
+                connection.execute(
+                    "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'final',?)",
+                    (media_id, f"trend-{index}.mp4")).lastrowid
+                for index in range(3)
+            ]
+            account_a = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Trend A')").lastrowid
+            account_b = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Trend B')").lastrowid
+            posted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            for artifact_id, account_id in zip(
+                    artifacts, (account_a, account_a, account_b)):
+                connection.execute(
+                    """INSERT INTO upload_tasks(
+                           media_item_id,artifact_id,account_id,status,posted_at)
+                       VALUES (?,?,?,'completed',?)""",
+                    (media_id, artifact_id, account_id, posted_at))
+        repository = UIRepository(self.db)
+        self.assertEqual(3, repository.posting_trend(7)[-1]["count"])
+        filtered = repository.posting_trend(7, account_a)
+        self.assertEqual(7, len(filtered))
+        self.assertEqual(2, filtered[-1]["count"])
+        self.assertEqual(14, len(repository.posting_trend(14, account_a)))
+
+    def test_discover_skips_videos_published_in_channel_skip_hours(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCskip')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Skip')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,?)""",
+                (route_id, "UCskip", "https://youtube.com/@skip", "22:00-06:00"))
+        youtube = YouTubeService(self.db, self.settings)
+        self.assertTrue(youtube.discover(
+            "skip0000001", "UCskip", "Video ban đêm",
+            "2026-12-02T15:30:00+00:00"))
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT status,error_message FROM media_items WHERE youtube_video_id='skip0000001'"
+            ).fetchone()
+            jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual("skipped", media["status"])
+        self.assertIn("22:00-06:00", media["error_message"])
+        self.assertEqual(0, jobs)
+        self.assertTrue(youtube.discover(
+            "allow000001", "UCskip", "Video ban ngày",
+            "2026-12-02T05:00:00+00:00"))
+        with self.db.connect() as connection:
+            jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual(1, jobs)
+
+    def test_websub_publish_time_applies_skip_to_early_notification_ingest(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCskip2')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Skip2')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,?)""",
+                (route_id, "UCskip2", "https://youtube.com/@skip2", "22:00-06:00"))
+        youtube = YouTubeService(self.db, self.settings)
+        self.assertTrue(youtube.discover("night000001", "UCskip2", "Night"))
+        self.assertFalse(youtube.discover(
+            "night000001", "UCskip2", "Night", "2026-12-02T15:30:00+00:00"))
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT status FROM media_items WHERE youtube_video_id='night000001'"
+            ).fetchone()
+            job = connection.execute(
+                "SELECT status FROM jobs WHERE kind='download'").fetchone()
+        self.assertEqual("skipped", media["status"])
+        self.assertEqual("cancelled", job["status"])
+
+    def test_short_video_skips_caption_overlay(self):
+        source = Path(self.temp.name) / "short_source.mp4"
+        source.write_bytes(b"video")
+        youtube = YouTubeService(self.db, self.settings)
+        youtube.discover("short000001", "UCshort", "Short demo")
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCshort')")
+            media_id = connection.execute(
+                "SELECT id FROM media_items WHERE youtube_video_id='short000001'"
+            ).fetchone()["id"]
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'downloaded',?)",
+                (media_id, str(source))).lastrowid
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,overlay_enabled) VALUES ('Short',1)"
+            ).lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) VALUES (?,?,?)",
+                (route_id, "UCshort", "https://youtube.com/@short"))
+            job = {"id": 1, "media_item_id": media_id,
+                   "payload": json.dumps({"artifact_id": artifact_id})}
+        calls = []
+        original_duration = ProcessHandler._duration
+        original_dimensions = ProcessHandler._dimensions
+        original_render = ProcessHandler._render
+        original_route_uploads = ProcessHandler._route_uploads
+        try:
+            ProcessHandler._duration = lambda _handler, _source: 30.0
+            ProcessHandler._dimensions = lambda _handler, _source: (1080, 1920)
+
+            def fake_render(handler, _source, destination, start, length,
+                            title="", part=1, total_parts=1, options=None):
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"rendered")
+                calls.append(options)
+
+            ProcessHandler._render = fake_render
+            ProcessHandler._route_uploads = lambda *_args, **_kwargs: None
+            ProcessHandler(self.db, self.settings).run(job)
+        finally:
+            ProcessHandler._duration = original_duration
+            ProcessHandler._dimensions = original_dimensions
+            ProcessHandler._render = original_render
+            ProcessHandler._route_uploads = original_route_uploads
+        self.assertEqual(1, len(calls))
+        self.assertFalse(calls[0].overlay_enabled)
+        with self.db.connect() as connection:
+            messages = [row["message"] for row in connection.execute(
+                "SELECT message FROM job_events ORDER BY id").fetchall()]
+        self.assertTrue(any("không chèn caption overlay" in message
+                            for message in messages))
 
     def test_inactive_account_still_drives_processing_but_not_uploads(self):
         with self.db.connect() as connection:
@@ -1794,6 +2434,31 @@ class PipelineDatabaseTests(unittest.TestCase):
             "ws://10.0.0.5:40444/devtools/browser/abc-123",
             GpmLoginClient._extract_cdp_url({"data": {"websocket_debugging_url": "ws://10.0.0.5:40444/devtools/browser/abc-123"}}),
         )
+
+    def test_gpm_profiles_url_uses_v3_api(self):
+        self.assertEqual(
+            "http://127.0.0.1:12554/api/v3/profiles",
+            GpmLoginClient.api_profiles_url("http://127.0.0.1:12554/api/v1"),
+        )
+
+    def test_gpm_api_port_is_read_next_to_exe(self):
+        with tempfile.TemporaryDirectory() as folder:
+            exe = Path(folder) / "GPMLogin.exe"
+            exe.write_bytes(b"")
+            (Path(folder) / "api_port.dat").write_text("12554", encoding="utf-8")
+            self.assertEqual(
+                "http://127.0.0.1:12554/api/v1",
+                GpmLoginClient.api_url_with_local_port(
+                    "http://127.0.0.1:9495/api/v1", str(exe)))
+            self.assertEqual(
+                "https://gpm.example.com/api/v1",
+                GpmLoginClient.api_url_with_local_port(
+                    "https://gpm.example.com/api/v1", str(exe)))
+            self.assertEqual(
+                "http://127.0.0.1:9495/api/v1",
+                GpmLoginClient.api_url_with_local_port(
+                    "http://127.0.0.1:9495/api/v1",
+                    str(Path(folder) / "empty" / "GPMLogin.exe")))
 
     def test_gpm_profile_in_use_can_reuse_returned_or_running_cdp(self):
         client = GpmLoginClient(DEFAULT_GPM_API_URL)
@@ -2619,6 +3284,34 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertTrue(context.pages[2].closed)
         self.assertIn("TikTok: đã dọn 2 tab upload cũ để tránh lỗi out of memory", logs)
 
+    def test_tiktok_profile_warmup_opens_blank_tab_and_waits(self):
+        class FakePage:
+            url = "about:blank"
+
+            def __init__(self):
+                self.waited = None
+                self.closed = False
+
+            def wait_for_timeout(self, milliseconds):
+                self.waited = milliseconds
+
+            def close(self):
+                self.closed = True
+
+        class FakeContext:
+            def __init__(self):
+                self.page = FakePage()
+
+            def new_page(self):
+                return self.page
+
+        logs = []
+        context = FakeContext()
+        UploadHandler._warm_up_tiktok_profile(context, log=logs.append)
+        self.assertEqual(UploadHandler.TIKTOK_PROFILE_WARMUP_MS, context.page.waited)
+        self.assertTrue(context.page.closed)
+        self.assertIn("TikTok: mở tab trống, chờ Chrome nạp extension Proton VPN", logs)
+
     def test_tiktok_caption_selects_first_hashtag_suggestion(self):
         original_click = UploadHandler._human_click
 
@@ -3180,6 +3873,17 @@ class BinaryUpdaterTests(unittest.TestCase):
         binary.write_bytes(b"binary")
         self.assertEqual(str(binary), DownloadHandler.yt_dlp_binary(self.settings))
 
+    def test_gpm_profiles_cache_keeps_last_loaded_list(self):
+        self.assertEqual([], services.load_gpm_profiles_cache(self.settings))
+        profiles = [
+            {"id": "profile-1", "name": "Main", "raw_proxy": "1.2.3.4:80"},
+            "not-a-dict",
+        ]
+        services.save_gpm_profiles_cache(self.settings, profiles)
+        self.assertEqual(
+            [{"id": "profile-1", "name": "Main", "raw_proxy": "1.2.3.4:80"}],
+            services.load_gpm_profiles_cache(self.settings))
+
     def test_quick_tunnel_domain_overrides_public_domain(self):
         self.settings.public_domain = "https://fixed.example.com"
         self.assertEqual(
@@ -3190,6 +3894,38 @@ class BinaryUpdaterTests(unittest.TestCase):
         self.assertEqual(
             "https://demo.trycloudflare.com",
             self.settings.websub_public_domain)
+
+    def test_quick_tunnel_rate_limit_fails_fast_with_clear_error(self):
+        class FakeProcess:
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir))
+
+        def fake_launch(can_update=None):
+            tunnel.process = FakeProcess()
+            tunnel._lines.append(
+                "ERR quick tunnel provisioning failed with status 429: "
+                "[10000] Tunnelstore request failed")
+
+        tunnel._launch = fake_launch
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError) as caught:
+            tunnel.start()
+        self.assertIn("429", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_quick_tunnel_url_parser_and_binary_path(self):
         line = "INF |  https://demo-words.trycloudflare.com  |"
@@ -3202,6 +3938,156 @@ class BinaryUpdaterTests(unittest.TestCase):
         tunnel = CloudflareQuickTunnel(
             self.settings, BinaryUpdater(self.data_dir))
         self.assertEqual(binary, tunnel.binary_path())
+
+    def test_quick_tunnel_health_check_reads_health_endpoint(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/health"
+        try:
+            self.assertTrue(CloudflareQuickTunnel._health_ok(url, 2))
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertFalse(CloudflareQuickTunnel._health_ok(url, 0.5))
+
+    def test_quick_tunnel_health_and_restart_backoff_schedule(self):
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir))
+        self.assertEqual(
+            [300.0, 600.0, 1200.0, 1200.0],
+            [tunnel._health_delay(index) for index in range(4)])
+        steps = []
+        backoff = tunnel.restart_backoff
+        for _ in range(5):
+            steps.append(backoff)
+            backoff = tunnel._next_backoff(backoff)
+        self.assertEqual([30, 60, 120, 150, 150], steps)
+
+    def test_quick_tunnel_start_requires_stable_health(self):
+        class FakeProcess:
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir))
+        tunnel.stability_timeout = 0.05
+
+        def fake_launch(can_update=None):
+            self.settings.quick_tunnel_url = (
+                "https://unstable.trycloudflare.com")
+            tunnel.process = FakeProcess()
+            tunnel._url_ready.set()
+
+        tunnel._launch = fake_launch
+        with mock.patch.object(
+                CloudflareQuickTunnel, "_health_ok", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "chưa ổn định"):
+                tunnel.start()
+        self.assertFalse(tunnel.running)
+
+    def test_quick_tunnel_start_health_checks_follow_schedule(self):
+        class FakeProcess:
+            def poll(self):
+                return None
+
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir))
+        tunnel.start_health_checks = (0.01, 0.02, 0.03)
+        tunnel.stability_timeout = 0.04
+        tunnel.process = FakeProcess()
+        self.settings.quick_tunnel_url = "https://schedule.trycloudflare.com"
+        results = iter([False, False, True])
+        calls = []
+
+        def fake_health(_url, _timeout):
+            calls.append(1)
+            return next(results)
+
+        with mock.patch.object(
+                CloudflareQuickTunnel, "_health_ok", side_effect=fake_health):
+            self.assertTrue(tunnel.wait_until_stable())
+        self.assertEqual(3, len(calls))
+
+    def test_quick_tunnel_monitor_recreates_tunnel_on_health_failure(self):
+        recovered = threading.Event()
+        recovered_url = {}
+
+        def on_recovered():
+            recovered_url["url"] = self.settings.quick_tunnel_url
+            recovered.set()
+
+        urls = iter([
+            "https://first.trycloudflare.com",
+            "https://second.trycloudflare.com",
+        ])
+
+        class FakeProcess:
+            returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        tunnel = CloudflareQuickTunnel(
+            self.settings, BinaryUpdater(self.data_dir),
+            on_recovered=on_recovered)
+        tunnel.health_intervals = (0.02,)
+        tunnel.health_failures_before_restart = 1
+        tunnel.restart_backoff = 0.02
+        tunnel.restart_backoff_max = 0.04
+        tunnel.health_timeout = 0.05
+        tunnel.stability_timeout = 0
+
+        def fake_launch(can_update=None):
+            self.settings.quick_tunnel_url = next(
+                urls, "https://second.trycloudflare.com")
+            tunnel.process = FakeProcess()
+            tunnel._url_ready.set()
+
+        tunnel._launch = fake_launch
+        with mock.patch.object(
+                CloudflareQuickTunnel, "_health_ok", return_value=False):
+            self.assertEqual(
+                "https://first.trycloudflare.com", tunnel.start())
+            deadline = time.time() + 5
+            while time.time() < deadline and not recovered.is_set():
+                time.sleep(0.02)
+            tunnel.stop()
+        self.assertTrue(recovered.is_set())
+        self.assertEqual(
+            "https://second.trycloudflare.com", recovered_url.get("url"))
 
 
 class WindowGeometryTests(unittest.TestCase):
@@ -3234,6 +4120,48 @@ class RegionDataTests(unittest.TestCase):
 
     def test_region_display_contains_code_and_name(self):
         self.assertEqual("MX — Mexico", region_display("MX", "Mexico"))
+
+
+class ResourceMonitorTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows process APIs only")
+    def test_system_cpu_and_memory_are_in_range(self):
+        monitor = ResourceMonitor()
+        time.sleep(0.2)
+        cpu = monitor.system_cpu_percent()
+        self.assertGreaterEqual(cpu, 0.0)
+        self.assertLessEqual(cpu, 100.0)
+        used, total = monitor.system_memory()
+        self.assertGreater(total, 0.0)
+        self.assertGreaterEqual(used, 0.0)
+        self.assertLessEqual(used, total)
+
+    def test_disk_free_reads_space_and_tolerates_bad_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertGreater(ResourceMonitor.disk_free_gb(folder), 0.0)
+        self.assertEqual(-1.0, ResourceMonitor.disk_free_gb(r"Z:\khong-ton-tai"))
+
+    @unittest.skipUnless(sys.platform == "win32", "nvidia-smi only on Windows")
+    def test_gpu_is_none_or_usage_triple(self):
+        gpu = ResourceMonitor().gpu()
+        if gpu is not None:
+            percent, used, total = gpu
+            self.assertGreaterEqual(percent, 0.0)
+            self.assertGreaterEqual(used, 0.0)
+            self.assertGreater(total, 0.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows process APIs only")
+    def test_process_usage_counts_own_process_and_ranges(self):
+        monitor = ResourceMonitor()
+        self.assertIn(os.getpid(), monitor._process_tree())
+        _cpu, ram_mb, count = monitor.process_usage()
+        self.assertGreater(ram_mb, 0.0)
+        self.assertGreaterEqual(count, 1)
+        time.sleep(0.2)
+        cpu, ram_mb, count = monitor.process_usage()
+        self.assertGreaterEqual(cpu, 0.0)
+        self.assertLessEqual(cpu, 100.0)
+        self.assertGreater(ram_mb, 0.0)
+        self.assertGreaterEqual(count, 1)
 
 
 if __name__ == "__main__": unittest.main()

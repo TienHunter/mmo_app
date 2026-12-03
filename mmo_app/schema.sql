@@ -34,15 +34,21 @@ CREATE TABLE IF NOT EXISTS tiktok_accounts(
  output_dir TEXT NOT NULL DEFAULT '', notification_sound TEXT NOT NULL DEFAULT '',
  split_enabled INTEGER, overlay_enabled INTEGER, background_path TEXT NOT NULL DEFAULT '',
  publish_enabled INTEGER, ai_api_url TEXT NOT NULL DEFAULT '', ai_api_key TEXT NOT NULL DEFAULT '',
- ai_model TEXT NOT NULL DEFAULT '', ai_system_prompt TEXT NOT NULL DEFAULT '');
+ ai_model TEXT NOT NULL DEFAULT '', ai_system_prompt TEXT NOT NULL DEFAULT '',
+ trim_start_seconds INTEGER NOT NULL DEFAULT 0, trim_end_seconds INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS channel_routes(
  id INTEGER PRIMARY KEY, name TEXT NOT NULL, account_id INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
  FOREIGN KEY(account_id) REFERENCES tiktok_accounts(id));
 CREATE TABLE IF NOT EXISTS channel_route_sources(
  route_id INTEGER NOT NULL, channel_id TEXT NOT NULL, source_url TEXT NOT NULL,
- segment_seconds INTEGER, zoom_percent INTEGER NOT NULL DEFAULT 100, speed REAL NOT NULL DEFAULT 1.0,
- background_path TEXT NOT NULL DEFAULT '',
+ segment_seconds INTEGER, zoom_percent INTEGER NOT NULL DEFAULT 100, speed REAL NOT NULL DEFAULT 0,
+ background_path TEXT NOT NULL DEFAULT '', video_type TEXT NOT NULL DEFAULT 'all',
+ skip_hours TEXT NOT NULL DEFAULT '',
+ post_weekdays TEXT NOT NULL DEFAULT '',
+ follow_account INTEGER NOT NULL DEFAULT 1,
+ zoom_width_percent INTEGER NOT NULL DEFAULT 100, zoom_height_percent INTEGER NOT NULL DEFAULT 100,
+ trim_start_seconds INTEGER NOT NULL DEFAULT 0, trim_end_seconds INTEGER NOT NULL DEFAULT 0,
  PRIMARY KEY(route_id,channel_id), UNIQUE(channel_id),
  FOREIGN KEY(route_id) REFERENCES channel_routes(id) ON DELETE CASCADE,
  FOREIGN KEY(channel_id) REFERENCES channels(channel_id));

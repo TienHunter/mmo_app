@@ -12,7 +12,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
@@ -23,10 +23,16 @@ from .settings import DEFAULT_GPM_API_URL, Settings, bundled_path
 LOGGER = logging.getLogger(__name__)
 YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 YOUTUBE_CHANNEL_ID = re.compile(r"^UC[A-Za-z0-9_-]{20,30}$")
+LOCAL_TZ = timezone(timedelta(hours=7))
+SKIP_HOUR_RANGE = re.compile(
+    r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
 
 # Split-length thresholds applied to the already speed-adjusted duration.
 SPLIT_THRESHOLDS_SECONDS = (300.0, 480.0, 900.0, 1080.0)
 MAX_VIDEO_PARTS = 5
+# shortcut: YouTube may raise the Shorts limit; adjust if that changes.
+SHORT_VIDEO_MAX_SECONDS = 180.0
+VIDEO_TYPE_FILTERS = ("all", "long", "short")
 
 # codec + args; CRF/CQ 18 giữ chất lượng gần tương đương x264.
 VIDEO_ENCODER_ARGS = {
@@ -47,12 +53,158 @@ DOWNLOAD_FORMATS = {
 }
 
 ROUTE_ACCOUNT_SQL = """
-SELECT a.*, s.background_path AS route_background_path
+SELECT a.*, s.background_path AS route_background_path,
+       s.speed AS route_speed, s.video_type AS route_video_type,
+       s.follow_account AS route_follow_account,
+       s.zoom_width_percent AS route_zoom_width,
+       s.zoom_height_percent AS route_zoom_height,
+       s.trim_start_seconds AS route_trim_start,
+       s.trim_end_seconds AS route_trim_end
 FROM channel_route_sources s
 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
 JOIN tiktok_accounts a ON a.id=r.account_id
 WHERE s.channel_id=? ORDER BY r.id LIMIT 1
 """
+
+
+def parse_skip_hours(raw: str) -> list[tuple[int, int]]:
+    """Parse 'HH:MM-HH:MM' ranges (comma/newline separated) into minutes."""
+    ranges: list[tuple[int, int]] = []
+    for chunk in re.split(r"[,;\n]+", str(raw or "")):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        match = SKIP_HOUR_RANGE.fullmatch(chunk)
+        if not match:
+            raise ValueError(
+                f"Khung giờ không hợp lệ: '{chunk}'. Dùng dạng HH:MM-HH:MM, "
+                "nhiều khung cách nhau bằng dấu phẩy.")
+        start_hour, start_minute, end_hour, end_minute = map(int, match.groups())
+        if (start_hour > 23 or end_hour > 23
+                or start_minute > 59 or end_minute > 59):
+            raise ValueError(f"Khung giờ không hợp lệ: '{chunk}'")
+        start = start_hour * 60 + start_minute
+        end = end_hour * 60 + end_minute
+        if start == end:
+            raise ValueError(
+                f"Khung giờ '{chunk}' có giờ bắt đầu trùng giờ kết thúc.")
+        ranges.append((start, end))
+    return ranges
+
+
+def normalize_skip_hours(raw: str) -> str:
+    """Canonical text for storage; raises ValueError for invalid input."""
+    return ", ".join(
+        f"{start // 60:02d}:{start % 60:02d}-{end // 60:02d}:{end % 60:02d}"
+        for start, end in parse_skip_hours(raw))
+
+
+WEEKDAY_NAMES = ("Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ nhật")
+
+
+def parse_post_weekdays(raw: str) -> list[int]:
+    """Parse weekday numbers (Mon=0..Sun=6, comma separated) into sorted days."""
+    days: set[int] = set()
+    for chunk in re.split(r"[,;\s]+", str(raw or "")):
+        if not chunk:
+            continue
+        try:
+            day = int(chunk)
+        except ValueError:
+            raise ValueError(
+                f"Thứ không hợp lệ: '{chunk}'. Dùng số 0-6 (0=Thứ 2, 6=Chủ nhật)."
+            ) from None
+        if not 0 <= day <= 6:
+            raise ValueError(
+                f"Thứ không hợp lệ: '{chunk}'. Dùng số 0-6 (0=Thứ 2, 6=Chủ nhật).")
+        days.add(day)
+    return sorted(days)
+
+
+def normalize_post_weekdays(raw: str) -> str:
+    """Canonical text for storage; empty means every weekday is allowed."""
+    return ",".join(str(day) for day in parse_post_weekdays(raw))
+
+
+def post_weekday_names(raw: str) -> str:
+    return ", ".join(WEEKDAY_NAMES[day] for day in parse_post_weekdays(raw))
+
+
+def published_outside_post_weekdays(published_at: str, raw: str) -> bool:
+    """True when the UTC+7 publish weekday is not one of the configured days."""
+    text = str(published_at or "").strip()
+    if not text:
+        return False
+    try:
+        allowed = parse_post_weekdays(raw)
+    except ValueError:
+        return False
+    if not allowed:
+        return False
+    try:
+        published = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    return published.astimezone(LOCAL_TZ).weekday() not in allowed
+
+
+def published_in_skip_hours(published_at: str, raw: str) -> bool:
+    """True when the YouTube publish time (shown in UTC+7) is in a skip range."""
+    text = str(published_at or "").strip()
+    if not text:
+        return False
+    try:
+        ranges = parse_skip_hours(raw)
+    except ValueError:
+        return False
+    if not ranges:
+        return False
+    try:
+        published = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    local = published.astimezone(LOCAL_TZ)
+    minute = local.hour * 60 + local.minute
+    for start, end in ranges:
+        if start < end:
+            if start <= minute < end:
+                return True
+        elif minute >= start or minute < end:
+            # Range wraps past midnight, e.g. 22:00-06:00.
+            return True
+    return False
+
+
+def format_elapsed_seconds(seconds: float) -> str:
+    """Render a job duration like '45 giây' or '2 phút 5 giây'."""
+    total = max(0, int(round(float(seconds or 0))))
+    if total < 60:
+        return f"{total} giây"
+    minutes, remainder = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes} phút {remainder} giây"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} giờ {minutes} phút"
+
+
+def video_kind(duration: float | None, dimensions: tuple[int, int] | None = None) -> str:
+    """Classify a YouTube video as a Short or a long video.
+
+    Shorts are at most SHORT_VIDEO_MAX_SECONDS and vertical/square.
+    """
+    try:
+        seconds = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        seconds = None
+    if seconds is None or seconds > SHORT_VIDEO_MAX_SECONDS:
+        return "long"
+    if dimensions and dimensions[0] > dimensions[1]:
+        return "long"
+    return "short"
 
 
 def channel_account(connection, channel_id: str | None):
@@ -380,23 +532,30 @@ class YouTubeService:
         channel_id = str((info or {}).get("channel_id") or "")
         return video_id, title, channel_id
 
-    def queue_test_video(self, value: str, account_id: int) -> int:
-        """Queue a one-off video for one TikTok account without channel routing."""
-        video_id, title, _channel_id = self.resolve_video_url(value)
+    def queue_video_link(self, value: str, account_id: int) -> int:
+        """Queue a video link for one TikTok account, keeping its YouTube channel."""
+        video_id, title, channel_id = self.resolve_video_url(value)
         with self.db.connect() as connection:
             account = connection.execute(
                 "SELECT id,name FROM tiktok_accounts WHERE id=?", (account_id,)).fetchone()
             if not account:
                 raise ValueError("Tài khoản TikTok không tồn tại")
             existing = connection.execute(
-                "SELECT id FROM media_items WHERE youtube_video_id=?", (video_id,)).fetchone()
+                "SELECT id,channel_id FROM media_items WHERE youtube_video_id=?",
+                (video_id,)).fetchone()
             if existing:
                 media_id = int(existing["id"])
+                if channel_id and str(existing["channel_id"] or "").startswith(
+                        "test_account_"):
+                    # Older link-added videos stored a placeholder channel.
+                    connection.execute(
+                        "UPDATE media_items SET channel_id=? WHERE id=?",
+                        (channel_id, media_id))
             else:
                 media_id = int(connection.execute(
                     """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
                        VALUES (?,?,?,?)""",
-                    (video_id, f"test_account_{int(account_id)}", title,
+                    (video_id, channel_id or f"test_account_{int(account_id)}", title,
                      f"https://www.youtube.com/watch?v={video_id}"),
                 ).lastrowid)
         self.db.enqueue(
@@ -406,7 +565,7 @@ class YouTubeService:
         )
         self.db.event(
             None, "INFO",
-            f"Test video: đã xếp hàng {video_id} cho tài khoản {account['name']}")
+            f"Dùng link video: đã xếp hàng {video_id} cho tài khoản {account['name']}")
         return media_id
 
     def sync_channels(self, resolved: list[tuple[str, str, str]] | None = None) -> None:
@@ -428,19 +587,88 @@ class YouTubeService:
                 connection.execute(
                     f"UPDATE channels SET active=(channel_id IN ({marks}))", values)
 
+    @staticmethod
+    def _skip_message(connection, channel_id: str,
+                      published_at: str) -> str:
+        row = connection.execute(
+            """SELECT s.skip_hours, s.post_weekdays FROM channel_route_sources s
+               JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+               WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
+            (channel_id,),
+        ).fetchone()
+        hours = str(row["skip_hours"] or "") if row else ""
+        weekdays = str(row["post_weekdays"] or "") if row else ""
+        in_hours = bool(hours) and published_in_skip_hours(published_at, hours)
+        outside_weekdays = published_outside_post_weekdays(published_at, weekdays)
+        if not in_hours and not outside_weekdays:
+            return ""
+        try:
+            published = datetime.fromisoformat(
+                str(published_at).replace("Z", "+00:00"))
+            reasons: list[str] = []
+            if in_hours:
+                reasons.append(f"bỏ qua khung giờ {normalize_skip_hours(hours)}")
+            if outside_weekdays:
+                reasons.append(
+                    f"chỉ nhận video đăng vào {post_weekday_names(weekdays)}")
+        except ValueError:
+            return ""
+        if published.tzinfo is None:
+            published = published.replace(tzinfo=timezone.utc)
+        local = published.astimezone(LOCAL_TZ)
+        return (
+            f"Bỏ qua video đăng lúc {local:%H:%M %d/%m/%Y} (UTC+7) vì kênh "
+            + " và ".join(reasons))
+
     def discover(self, video_id: str, channel_id: str, title: str, published_at: str = "") -> bool:
+        skip_message = ""
+        skipped_existing = False
         with self.db.connect() as connection:
+            skip_message = self._skip_message(
+                connection, channel_id, published_at)
             existing = connection.execute(
-                "SELECT id FROM media_items WHERE youtube_video_id=?", (video_id,)).fetchone()
+                "SELECT id,status FROM media_items WHERE youtube_video_id=?",
+                (video_id,),
+            ).fetchone()
             if existing:
-                return False
-            cursor = connection.execute(
-                """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url,published_at)
-                   VALUES (?,?,?,?,?)""",
-                (video_id, channel_id, title,
-                 f"https://www.youtube.com/watch?v={video_id}", published_at),
-            )
-            media_id = int(cursor.lastrowid)
+                # The notification fast path may discover first without a
+                # publish time; apply the window when WebSub fills it in.
+                if skip_message and existing["status"] == "discovered":
+                    connection.execute(
+                        """UPDATE media_items SET status='skipped',
+                             error_message=?,updated_at=? WHERE id=?""",
+                        (skip_message, utc_now(), existing["id"]),
+                    )
+                    connection.execute(
+                        """UPDATE jobs SET status='cancelled',
+                             error_message=?,updated_at=?
+                           WHERE media_item_id=? AND kind='download'
+                             AND status IN ('queued','retry_wait')""",
+                        (skip_message, utc_now(), existing["id"]),
+                    )
+                    skipped_existing = True
+                else:
+                    return False
+            else:
+                cursor = connection.execute(
+                    """INSERT OR IGNORE INTO media_items(
+                         youtube_video_id,channel_id,title,source_url,published_at,
+                         status,error_message)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    (video_id, channel_id, title,
+                     f"https://www.youtube.com/watch?v={video_id}", published_at,
+                     "skipped" if skip_message else "discovered",
+                     skip_message or None),
+                )
+                if cursor.rowcount == 0:
+                    return False
+                media_id = int(cursor.lastrowid)
+        if skipped_existing:
+            self.db.event(None, "INFO", skip_message)
+            return False
+        if skip_message:
+            self.db.event(None, "INFO", skip_message)
+            return True
         self.db.enqueue("download", media_id, f"download:{video_id}")
         return True
 
@@ -513,11 +741,12 @@ class DownloadHandler:
         if ffmpeg_binary and (ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
             options["ffmpeg_location"] = ffmpeg_binary
         orientation_filter = self._source_orientation_filter()
+        video_filter = self._channel_video_type(media["channel_id"])
         binary = self.yt_dlp_binary(self.settings)
         if binary:
             self._run_binary_download(
                 binary, media, job, job_payload, target, orientation_filter,
-                cookies_path, js_runtimes, ffmpeg_binary)
+                video_filter, cookies_path, js_runtimes, ffmpeg_binary)
             return
         try:
             import yt_dlp
@@ -525,30 +754,39 @@ class DownloadHandler:
             raise RuntimeError("Thiếu dependency yt-dlp") from exc
         with _hide_child_console_windows():
             with yt_dlp.YoutubeDL(options) as ydl:
-                if orientation_filter != "both":
+                if orientation_filter != "both" or video_filter != "all":
                     metadata = ydl.extract_info(
                         media["source_url"], download=False)
                     metadata_dimensions = self._metadata_dimensions(metadata)
-                    if metadata_dimensions and not self._orientation_allowed(metadata_dimensions, orientation_filter):
-                        self._skip_for_orientation(
-                            job, media, metadata_dimensions, orientation_filter, "metadata trước khi tải")
-                        return
-                    if not metadata_dimensions:
-                        self.db.event(
-                            job["id"] if job and "id" in job.keys() else None,
-                            "INFO",
-                            "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
-                        )
+                    if orientation_filter != "both":
+                        if metadata_dimensions and not self._orientation_allowed(metadata_dimensions, orientation_filter):
+                            self._skip_for_orientation(
+                                job, media, metadata_dimensions, orientation_filter, "metadata trước khi tải")
+                            return
+                        if not metadata_dimensions:
+                            self.db.event(
+                                job["id"] if job and "id" in job.keys() else None,
+                                "INFO",
+                                "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
+                            )
+                    if video_filter != "all":
+                        duration = self._metadata_duration(metadata)
+                        if not self._video_type_allowed(duration, metadata_dimensions, video_filter):
+                            self._skip_for_video_type(
+                                job, media, duration, metadata_dimensions,
+                                video_filter, "metadata trước khi tải")
+                            return
                 info = ydl.extract_info(media["source_url"], download=True)
                 path = Path(ydl.prepare_filename(info))
-        self._finish_download(job, media, job_payload, path, orientation_filter)
+        self._finish_download(
+            job, media, job_payload, path, orientation_filter, video_filter)
 
     def _run_binary_download(self, binary: str, media, job, job_payload,
                              target: Path, orientation_filter: str,
-                             cookies_path: str, js_runtimes: dict,
-                             ffmpeg_binary: str) -> None:
+                             video_filter: str, cookies_path: str,
+                             js_runtimes: dict, ffmpeg_binary: str) -> None:
         base = [binary, "--ignore-config", "--no-warnings",
-                "--no-progress", "--no-playlist"]
+                "--no-progress", "--no-playlist", "--encoding", "utf-8"]
         if cookies_path:
             base += ["--cookies", cookies_path]
         if js_runtimes:
@@ -556,7 +794,7 @@ class DownloadHandler:
         if ffmpeg_binary and (
                 ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
             base += ["--ffmpeg-location", ffmpeg_binary]
-        if orientation_filter != "both":
+        if orientation_filter != "both" or video_filter != "all":
             result = self._run_ytdlp_binary(
                 [*base, "--dump-single-json", "--skip-download",
                  media["source_url"]],
@@ -568,18 +806,27 @@ class DownloadHandler:
                 raise RuntimeError(
                     "yt-dlp binary không trả JSON metadata hợp lệ") from exc
             dimensions = self._metadata_dimensions(metadata)
-            if dimensions and not self._orientation_allowed(
-                    dimensions, orientation_filter):
-                self._skip_for_orientation(
-                    job, media, dimensions, orientation_filter,
-                    "metadata trước khi tải")
-                return
-            if not dimensions:
-                self.db.event(
-                    job["id"] if job and "id" in job.keys() else None,
-                    "INFO",
-                    "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
-                )
+            if orientation_filter != "both":
+                if dimensions and not self._orientation_allowed(
+                        dimensions, orientation_filter):
+                    self._skip_for_orientation(
+                        job, media, dimensions, orientation_filter,
+                        "metadata trước khi tải")
+                    return
+                if not dimensions:
+                    self.db.event(
+                        job["id"] if job and "id" in job.keys() else None,
+                        "INFO",
+                        "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
+                    )
+            if video_filter != "all":
+                duration = self._metadata_duration(metadata)
+                if not self._video_type_allowed(
+                        duration, dimensions, video_filter):
+                    self._skip_for_video_type(
+                        job, media, duration, dimensions, video_filter,
+                        "metadata trước khi tải")
+                    return
         template = str(target / "%(title).180B [%(id)s].%(ext)s")
         result = self._run_ytdlp_binary(
             [*base, "-f", self.download_format(self.settings.download_quality),
@@ -592,7 +839,8 @@ class DownloadHandler:
             raise RuntimeError(
                 "yt-dlp binary kết thúc nhưng không trả đường dẫn file")
         self._finish_download(
-            job, media, job_payload, Path(lines[-1]), orientation_filter)
+            job, media, job_payload, Path(lines[-1]), orientation_filter,
+            video_filter)
 
     @staticmethod
     def _run_ytdlp_binary(args: list[str], timeout: int | None = None):
@@ -613,7 +861,7 @@ class DownloadHandler:
         return result
 
     def _finish_download(self, job, media, job_payload, path: Path,
-                         orientation_filter: str) -> None:
+                         orientation_filter: str, video_filter: str = "all") -> None:
         if not path.exists() and path.suffix.lower() != ".mp4":
             path = path.with_suffix(".mp4")
         if not path.is_file() or path.stat().st_size <= 0:
@@ -630,6 +878,13 @@ class DownloadHandler:
                 "INFO",
                 f"Download: video {self._orientation_name(dimensions)} khớp bộ lọc {self._orientation_filter_label(orientation_filter)}",
             )
+        if video_filter != "all":
+            duration = self._duration(path)
+            dimensions = self._dimensions(path)
+            if not self._video_type_allowed(duration, dimensions, video_filter):
+                self._skip_for_video_type(
+                    job, media, duration, dimensions, video_filter, "file đã tải")
+                return
         with self.db.connect() as connection:
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO artifacts(media_item_id,kind,path,size_bytes) VALUES (?,?,?,?)",
@@ -679,6 +934,73 @@ class DownloadHandler:
         value = str(getattr(self.settings, "source_orientation_filter",
                     "both") or "both").strip().lower()
         return value if value in {"both", "landscape", "portrait"} else "both"
+
+    def _channel_video_type(self, channel_id: str | None) -> str:
+        if not channel_id:
+            return "all"
+        with self.db.connect() as connection:
+            row = connection.execute(
+                """SELECT s.video_type FROM channel_route_sources s
+                JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+                WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+        value = str(row["video_type"] or "all").strip().lower() if row else "all"
+        return value if value in VIDEO_TYPE_FILTERS else "all"
+
+    @classmethod
+    def _metadata_duration(cls, info: dict | None) -> float | None:
+        if not isinstance(info, dict):
+            return None
+        try:
+            return float(info.get("duration"))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _video_type_allowed(duration: float | None, dimensions: tuple[int, int] | None,
+                            video_filter: str) -> bool:
+        # Cannot classify without a duration: keep the video rather than drop it.
+        if video_filter == "all" or duration is None:
+            return True
+        return video_kind(duration, dimensions) == video_filter
+
+    def _skip_for_video_type(self, job, media, duration: float | None,
+                             dimensions: tuple[int, int] | None,
+                             video_filter: str, source: str) -> None:
+        kind = video_kind(duration, dimensions)
+        label = "video short" if kind == "short" else "video dài"
+        message = (
+            f"Download: bỏ qua {label} từ {source} vì kênh chỉ tải "
+            f"{self._video_type_filter_label(video_filter)}"
+        )
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE media_items SET status='skipped',error_message=?,updated_at=? WHERE id=?",
+                (message, utc_now(), media["id"]),
+            )
+        self.db.event(job["id"] if job and "id" in job.keys()
+                      else None, "INFO", message)
+
+    def _duration(self, source: Path) -> float | None:
+        try:
+            result = subprocess.run(
+                [self.settings.media_binary("ffprobe"), "-v", "error",
+                 "-show_entries", "format=duration", "-of",
+                 "default=nw=1:nk=1", str(source)],
+                capture_output=True, text=True, check=True, timeout=60,
+                **_hidden_subprocess_kwargs(),
+            )
+            return float(result.stdout.strip())
+        except Exception:
+            return None
+
+    @staticmethod
+    def _video_type_filter_label(video_filter: str) -> str:
+        return {
+            "long": "video dài",
+            "short": "video short",
+        }.get(video_filter, "mọi loại video")
 
     @classmethod
     def _metadata_dimensions(cls, info: dict | None) -> tuple[int, int] | None:
@@ -801,6 +1123,8 @@ class ProcessingOptions:
     notification_sound: str = ""
     split_enabled: bool | None = None
     overlay_enabled: bool | None = None
+    trim_start_seconds: int = 0
+    trim_end_seconds: int = 0
 
     def zoom_pair(self) -> tuple[int, int]:
         width = self.zoom_width_percent if self.zoom_width_percent is not None else self.zoom_percent
@@ -856,8 +1180,25 @@ class ProcessHandler:
         output = Path(options.output_dir or self.settings.output_dir)
         output.mkdir(parents=True, exist_ok=True)
         duration = self._duration(source)
+        if video_kind(duration, self._dimensions(source)) == "short":
+            # Shorts already carry their own text; never burn the title caption in.
+            self.db.event(
+                job["id"], "INFO",
+                "Video short: không chèn caption overlay lên video")
+            options = replace(options, overlay_enabled=False)
         segments = []
-        effective_duration = duration / options.speed
+        trim_start = max(0.0, float(options.trim_start_seconds or 0))
+        trim_end = max(0.0, float(options.trim_end_seconds or 0))
+        if trim_start + trim_end >= duration - 0.5:
+            self.db.event(
+                job["id"],
+                "WARNING",
+                f"Bỏ đầu {trim_start:g}s + bỏ cuối {trim_end:g}s vượt thời lượng video "
+                f"{duration:.1f}s; bỏ qua cắt đầu/cuối",
+            )
+            trim_start = trim_end = 0.0
+        trimmed_duration = duration - trim_start - trim_end
+        effective_duration = trimmed_duration / options.speed
         split_enabled = (
             self.settings.split_enabled
             if options.split_enabled is None else bool(options.split_enabled)
@@ -866,12 +1207,35 @@ class ProcessHandler:
             effective_duration,
             getattr(self.settings, "split_threshold_seconds", None),
         ) if split_enabled else 1
+        average_settings = list(
+            getattr(self.settings, "split_average_seconds_by_parts", None) or [])
+        average_seconds = 0
+        if 2 <= total_parts <= 5 and total_parts - 2 < len(average_settings):
+            average_seconds = max(0, int(average_settings[total_parts - 2] or 0))
+        processed_duration = effective_duration
+        if total_parts > 1 and average_seconds > 0:
+            target_duration = float(average_seconds * total_parts)
+            if target_duration < effective_duration:
+                processed_duration = target_duration
+                self.db.event(
+                    job["id"],
+                    "INFO",
+                    f"Cắt theo thời gian trung bình: {average_seconds}s × "
+                    f"{total_parts} phần = {target_duration:.0f}s; bỏ "
+                    f"{effective_duration - target_duration:.1f}s cuối video",
+                )
         segment_ranges = self.segment_ranges_for_parts(
-            effective_duration, total_parts)
+            processed_duration, total_parts)
+        trim_note = (
+            f", bỏ đầu={trim_start:g}s, bỏ cuối={trim_end:g}s, duration sau cắt={trimmed_duration:.1f}s"
+            if trim_start or trim_end else "")
+        average_note = (
+            f", giới hạn trung bình={processed_duration:.1f}s"
+            if processed_duration < effective_duration else "")
         self.db.event(
             job["id"],
             "INFO",
-            f"Process: duration gốc={duration:.1f}s, speed={options.speed:.3g}x, duration sau speed={effective_duration:.1f}s, parts={total_parts}, output={output}",
+            f"Process: duration gốc={duration:.1f}s{trim_note}, speed={options.speed:.3g}x, duration sau speed={effective_duration:.1f}s{average_note}, parts={total_parts}, output={output}",
         )
         prepared_caption: str | None = None
         prepared_title_based = False
@@ -897,16 +1261,20 @@ class ProcessHandler:
         for index, (output_start, output_length) in enumerate(segment_ranges, start=1):
             destination = self.output_path(
                 output, media["title"] or "", index)
+            render_started = time.monotonic()
             self._render(
                 source,
                 destination,
-                output_start * options.speed,
-                output_length * options.speed if total_parts > 1 else None,
+                trim_start + output_start * options.speed,
+                output_length * options.speed
+                if (total_parts > 1 or trim_end > 0) else None,
                 media["title"] or "",
                 index,
                 total_parts,
                 options,
             )
+            render_elapsed = format_elapsed_seconds(
+                time.monotonic() - render_started)
             LOGGER.info(
                 "Process part %s/%s done: %s", index, total_parts, destination)
             account_label = (
@@ -915,7 +1283,7 @@ class ProcessHandler:
             self.db.event(
                 job["id"],
                 "INFO",
-                f"Xử lý xong phần {index}/{total_parts}: {destination.name} — sẵn sàng đăng TikTok{account_label} ({destination})",
+                f"Xử lý xong phần {index}/{total_parts}: {destination.name} — sẵn sàng đăng TikTok{account_label} ({destination}) | Thời gian cắt: {render_elapsed}",
             )
             segments.append((index, destination))
         with self.db.connect() as connection:
@@ -937,23 +1305,40 @@ class ProcessHandler:
         with self.db.connect() as connection:
             if account_id:
                 row = connection.execute(
-                    """SELECT a.*, '' AS route_background_path
+                    """SELECT a.*, '' AS route_background_path,
+                              1 AS route_follow_account,
+                              0 AS route_speed, 'all' AS route_video_type
                        FROM tiktok_accounts a WHERE a.id=?""",
                     (int(account_id),),
                 ).fetchone()
                 if not row:
-                    raise RuntimeError("Tài khoản TikTok của video test không tồn tại")
+                    raise RuntimeError("Tài khoản TikTok của video dùng link không tồn tại")
             else:
                 row = channel_account(connection, channel_id)
         default_zoom = max(
             0, min(300, int(self.settings.video_zoom_percent if self.settings.video_zoom_percent is not None else 100)))
         default_speed = max(0.25, min(4.0, float(self.settings.video_speed or 1.0)))
         if row:
-            speed = float(row["speed"] if row["speed"] is not None else default_speed)
-            zoom_width = int(
-                row["zoom_width_percent"] if row["zoom_width_percent"] is not None else default_zoom)
-            zoom_height = int(
-                row["zoom_height_percent"] if row["zoom_height_percent"] is not None else default_zoom)
+            # follow_account=1: speed/zoom/trim come from the TikTok account.
+            # follow_account=0: use the per-channel values below.
+            if bool(row["route_follow_account"]):
+                speed = float(row["speed"] if row["speed"] is not None else default_speed)
+                zoom_width = int(
+                    row["zoom_width_percent"] if row["zoom_width_percent"] is not None else default_zoom)
+                zoom_height = int(
+                    row["zoom_height_percent"] if row["zoom_height_percent"] is not None else default_zoom)
+                trim_start = max(0, int(row["trim_start_seconds"] or 0))
+                trim_end = max(0, int(row["trim_end_seconds"] or 0))
+            else:
+                route_speed = float(row["route_speed"] or 0)
+                speed = route_speed if route_speed > 0 else float(
+                    row["speed"] if row["speed"] is not None else default_speed)
+                zoom_width = int(
+                    row["route_zoom_width"] if row["route_zoom_width"] is not None else default_zoom)
+                zoom_height = int(
+                    row["route_zoom_height"] if row["route_zoom_height"] is not None else default_zoom)
+                trim_start = max(0, int(row["route_trim_start"] or 0))
+                trim_end = max(0, int(row["route_trim_end"] or 0))
             background_path = str(
                 row["background_path"] or row["route_background_path"]
                 or self.settings.video_background_path or "").strip()
@@ -981,6 +1366,8 @@ class ProcessHandler:
                 notification_sound=str(row["notification_sound"] or ""),
                 split_enabled=split_enabled,
                 overlay_enabled=overlay_enabled,
+                trim_start_seconds=trim_start,
+                trim_end_seconds=trim_end,
             )
         return ProcessingOptions(
             segment_seconds=max(5, int(self.settings.segment_seconds or 60)),
@@ -1017,14 +1404,15 @@ class ProcessHandler:
     def segment_ranges_for_parts(duration: float, parts: int) -> list[tuple[float, float]]:
         """Split into near-equal parts with a small deliberate length difference.
 
-        Offsets stay within roughly 5% of the average part; the last part
-        absorbs the remainder so the total still matches the source duration.
+        Offsets stay within roughly 5% of the average part; the first part is
+        always shorter than average so it is ready to upload soonest, and the
+        last part absorbs the remainder so the total still matches the source.
         """
         parts = max(1, min(MAX_VIDEO_PARTS, int(parts)))
         if duration <= 0 or parts == 1:
             return [(0.0, max(0.0, duration))]
         base = duration / parts
-        offsets = (0.05, -0.03, 0.04, -0.02)
+        offsets = (-0.03, 0.05, 0.04, -0.02)
         ranges: list[tuple[float, float]] = []
         start = 0.0
         for index in range(parts - 1):
@@ -1192,7 +1580,7 @@ class ProcessHandler:
             options.background_path) if options.background_path else None
         use_background = bool(background and background.is_file(
         ) and self.ASPECT_SIZES.get(options.aspect_ratio))
-        if destination.is_file() and destination.stat().st_size > 0 and not video_filters and not use_background and not caption_image:
+        if destination.is_file() and destination.stat().st_size > 0 and not video_filters and not use_background and not caption_image and start == 0 and length is None:
             return
         command = [self.settings.media_binary(
             "ffmpeg"), "-y", "-ss", str(start)]
@@ -1638,7 +2026,7 @@ class ProcessHandler:
                     (int(account_id),),
                 ).fetchone()
                 if not account:
-                    raise RuntimeError("Tài khoản TikTok của video test không tồn tại")
+                    raise RuntimeError("Tài khoản TikTok của video dùng link không tồn tại")
                 return account
             media = connection.execute(
                 "SELECT channel_id FROM media_items WHERE id=?", (media_id,)).fetchone()
@@ -1704,7 +2092,7 @@ class ProcessHandler:
                     queued.append((int(task["id"]), media_id))
             if is_test:
                 test_message = (
-                    f"Test video: đã tạo {len(artifacts)} bản ghi hàng đợi "
+                    f"Dùng link video: đã tạo {len(artifacts)} bản ghi hàng đợi "
                     f"cho tài khoản {account['name']}")
         if test_message:
             self.db.event(None, "INFO", test_message)
@@ -1838,7 +2226,10 @@ class TikTokBrowserOutOfMemory(RuntimeError):
 class UploadHandler:
     TIKTOK_UPLOAD_TIMEOUT_MS = 150_000
     TIKTOK_UPLOAD_MAX_ATTEMPTS = 2
-    TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload"
+    # GPM reports CDP before the profile's extensions finish loading; Proton VPN
+    # needs this blank-tab wait or TikTok loads with the raw exit IP.
+    TIKTOK_PROFILE_WARMUP_MS = 10_000
+    TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video"
     TIKTOK_CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
     TIKTOK_REGION_URLS = (
         ("https://ipwho.is/", "country_code"),
@@ -2089,6 +2480,7 @@ class UploadHandler:
             if not browser.contexts:
                 raise ManualAction("Browser CDP không có context")
             context = browser.contexts[0]
+            UploadHandler._warm_up_tiktok_profile(context, log=emit)
             UploadHandler._check_tiktok_region(
                 context, expected_region, log=emit)
             last_oom_error: TikTokBrowserOutOfMemory | None = None
@@ -2168,6 +2560,22 @@ class UploadHandler:
         except Exception:
             return False
         return "tiktok.com/upload" in url or "tiktok.com/tiktokstudio/upload" in url or "/tiktokstudio/upload" in url
+
+    @staticmethod
+    def _warm_up_tiktok_profile(context, log: Callable[[str], None] | None = None) -> None:
+        """Open a blank tab first so Chrome can finish loading the GPM profile's
+        extensions (Proton VPN) before any TikTok page is requested."""
+        emit = log or (lambda _message: None)
+        emit("TikTok: mở tab trống, chờ Chrome nạp extension Proton VPN")
+        page = context.new_page()
+        try:
+            page.wait_for_timeout(UploadHandler.TIKTOK_PROFILE_WARMUP_MS)
+        finally:
+            try:
+                page.close()
+            except Exception:
+                pass
+        emit("TikTok: đã chờ extension, bắt đầu mở trang TikTok")
 
     @staticmethod
     def _close_stale_tiktok_upload_pages(context, log: Callable[[str], None] | None = None) -> int:
@@ -2930,6 +3338,34 @@ class ManualAction(RuntimeError):
     pass
 
 
+def gpm_profiles_cache_path(settings: Settings) -> Path:
+    return Path(settings.data_dir) / "gpm_profiles.json"
+
+
+def load_gpm_profiles_cache(settings: Settings) -> list[dict]:
+    """Last successfully loaded GPM profile list, used when GPM is offline."""
+    try:
+        raw = json.loads(gpm_profiles_cache_path(settings).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def save_gpm_profiles_cache(settings: Settings, profiles: list[dict]) -> None:
+    path = gpm_profiles_cache_path(settings)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(profiles, ensure_ascii=False), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        LOGGER.warning("Không ghi được cache GPM profile", exc_info=True)
+
+
 class GpmLoginClient:
     """Small adapter for GPM Login API v3.
 
@@ -3017,7 +3453,9 @@ class GpmLoginClient:
                 LOGGER.exception("Could not write GPM event")
 
     def _get_json(self, path: str) -> object:
-        url = self.api_url + path
+        return self._read_json(self.api_url + path)
+
+    def _read_json(self, url: str) -> object:
         request = urllib.request.Request(
             url, headers={"Accept": "application/json"})
         try:
@@ -3031,6 +3469,46 @@ class GpmLoginClient:
         except json.JSONDecodeError as exc:
             raise ManualAction(
                 f"GPM API trả dữ liệu không phải JSON tại {url}: {raw[:300]}") from exc
+
+    @staticmethod
+    def api_profiles_url(api_url: str) -> str:
+        parsed = urllib.parse.urlparse(
+            (api_url or DEFAULT_GPM_API_URL).strip())
+        return f"{parsed.scheme or 'http'}://{parsed.netloc}/api/v3/profiles"
+
+    def list_profiles(self) -> list[dict]:
+        """Profiles from GPM's v3 API; GPM Login must be running."""
+        payload = self._read_json(self.api_profiles_url(self.api_url))
+        if isinstance(payload, dict) and payload.get("success") is False:
+            message = payload.get("message") or payload.get(
+                "msg") or payload.get("error") or "GPM API báo lỗi khi đọc danh sách profile"
+            raise ManualAction(str(message))
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        return [item for item in (data or []) if isinstance(item, dict)]
+
+    @staticmethod
+    def local_api_port(exe_path: str) -> int:
+        """GPM writes the real local API port to api_port.dat next to its exe."""
+        if not exe_path:
+            return 0
+        try:
+            port = int((Path(exe_path).parent /
+                        "api_port.dat").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return 0
+        return port
+
+    @classmethod
+    def api_url_with_local_port(cls, api_url: str, exe_path: str) -> str:
+        """Point a localhost API URL at the port in api_port.dat; leave remote URLs alone."""
+        port = cls.local_api_port(exe_path)
+        if not port:
+            return api_url
+        parsed = urllib.parse.urlparse(
+            (api_url or DEFAULT_GPM_API_URL).strip())
+        if (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+            return api_url
+        return parsed._replace(netloc=f"{parsed.hostname}:{port}").geturl()
 
     def stop_profile(self, profile_id: str) -> object:
         profile_id = str(profile_id or "").strip()
@@ -3285,7 +3763,7 @@ class PipelineOrchestrator:
                     if media["channel_title"]:
                         channel = media["channel_title"]
                     elif str(media["channel_id"] or "").startswith("test_account_"):
-                        channel = "Test video"
+                        channel = "không rõ kênh"
                     else:
                         channel = media["channel_id"] or "không rõ kênh"
                 if kind == "upload":
@@ -3343,11 +3821,15 @@ class PipelineOrchestrator:
                 self.stop_event.wait(self.settings.worker_poll_seconds)
                 continue
             details = self._job_details(job)
+            started = time.monotonic()
             try:
                 self.db.event(job["id"], "INFO", f"Bắt đầu {details}")
                 self.handlers[job["kind"]].run(job)
                 if self.db.complete(job["id"]):
-                    self.db.event(job["id"], "INFO", f"Hoàn tất {details}")
+                    elapsed = format_elapsed_seconds(time.monotonic() - started)
+                    self.db.event(
+                        job["id"], "INFO",
+                        f"Hoàn tất {details} | Thời gian xử lý: {elapsed}")
                 else:
                     self.db.event(job["id"], "WARNING", "Job đã bị hủy trước khi hoàn tất")
             except JobKilled:

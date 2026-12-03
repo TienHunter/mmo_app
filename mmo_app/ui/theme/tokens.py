@@ -14,6 +14,7 @@ DEFAULT_FONT_PT = 10.0
 TOKENS: dict[ThemeMode, dict[str, str]] = {
     ThemeMode.LIGHT: {
         "window": "#F4F6FA", "surface": "#FFFFFF", "surface_alt": "#EDF1F7",
+        "table_alt": "#E7EEF9",
         "sidebar": "#0E1A2B", "sidebar_hover": "#1A2A42", "sidebar_active": "#2F6FED",
         "text": "#111C2E", "muted": "#5C6B80", "border": "#DCE3EE",
         "primary": "#2F6FED", "primary_hover": "#1F5AD4", "primary_soft": "#E8F0FE",
@@ -24,6 +25,7 @@ TOKENS: dict[ThemeMode, dict[str, str]] = {
     },
     ThemeMode.DARK: {
         "window": "#0B1220", "surface": "#131D2E", "surface_alt": "#1B2739",
+        "table_alt": "#22334C",
         "sidebar": "#08111F", "sidebar_hover": "#15233A", "sidebar_active": "#2F6FED",
         "text": "#E7EDF6", "muted": "#9DAEC4", "border": "#27364D",
         "primary": "#5B95FF", "primary_hover": "#7AA9FF", "primary_soft": "#1C2F4F",
@@ -97,6 +99,7 @@ def stylesheet(mode: ThemeMode, font_pt: float = DEFAULT_FONT_PT) -> str:
     QFrame#emptyState {{ background: {t['surface_alt']}; border: 1px dashed {t['border']}; border-radius: {RADIUS['lg']}px; }}
     QFrame#attentionRow {{ background: {t['surface_alt']}; border-radius: {RADIUS['sm']}px; }}
     QTableView, QTableWidget {{ background: {t['surface']}; alternate-background-color: {t['surface_alt']}; border: 1px solid {t['border']}; border-radius: {RADIUS['md']}px; gridline-color: {t['border']}; selection-background-color: {t['primary']}; selection-color: #FFFFFF; }}
+    QTableWidget#logsTable {{ alternate-background-color: {t['table_alt']}; }}
     QTableView::item, QTableWidget::item {{ padding: 0 8px; }}
     QHeaderView::section {{ background: {t['surface_alt']}; color: {t['muted']}; border: none; border-bottom: 1px solid {t['border']}; border-right: 1px solid {t['border']}; padding: 9px 10px; font-weight: 600; }}
     QHeaderView::section:hover {{ background: {t['border']}; }}
@@ -104,6 +107,7 @@ def stylesheet(mode: ThemeMode, font_pt: float = DEFAULT_FONT_PT) -> str:
     QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QPlainTextEdit {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: {RADIUS['sm']}px; padding: 7px 10px; selection-background-color: {t['primary']}; selection-color: #FFFFFF; }}
     QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {{ border-color: {t['primary']}; }}
     QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QTextEdit:disabled, QPlainTextEdit:disabled {{ color: {t['disabled']}; background: {t['surface_alt']}; }}
+    QLineEdit[invalid="true"] {{ border-color: {t['danger']}; }}
     QComboBox {{ padding-right: 26px; }}
     QComboBox QAbstractItemView {{ background: {t['surface']}; border: 1px solid {t['border']}; border-radius: {RADIUS['sm']}px; padding: 4px; outline: 0; selection-background-color: {t['primary_soft']}; selection-color: {t['text']}; }}
     QCheckBox {{ spacing: 8px; }}

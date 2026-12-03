@@ -14,14 +14,14 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ..components import CopyableTable, TablePager, show_toast
+from ..components import CopyableTable, TablePager, TableSorter, show_toast
 from ..services.repository import UIRepository, format_local_time
 
 
 UPLOAD_STATUS_LABELS = {
     "pending": "Chờ đăng",
     "completed": "Đã đăng",
-    "test_ready": "Test xong (không đăng)",
+    "test_ready": "Sẵn sàng đăng tay",
     "no_task": "Chưa xếp lịch",
 }
 
@@ -95,6 +95,27 @@ class QueuePage(QWidget):
         self.pager = TablePager()
         self.pager.page_changed.connect(self._render_page)
         layout.addWidget(self.pager)
+        self.sorter = TableSorter(
+            self.table, self._sort_text, self._sort_changed)
+
+    def _sort_text(self, task: dict, column: int) -> str:
+        if column == 0:
+            return task["video_title"] or ""
+        if column == 1:
+            return format_local_time(task["created_at"])
+        if column == 2:
+            return task["account_name"] or "Chưa gán"
+        if column == 3:
+            return UPLOAD_STATUS_LABELS.get(task["status"], task["status"])
+        if column == 4:
+            return format_local_time(task["scheduled_at"])
+        if column == 5:
+            return format_local_time(task["posted_at"])
+        return task["path"] or ""
+
+    def _sort_changed(self) -> None:
+        self.pager.reset()
+        self._render_page()
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -135,7 +156,7 @@ class QueuePage(QWidget):
         if not marked:
             show_toast(
                 self,
-                "Chọn dòng video đã đăng thủ công (bỏ qua video test và dòng Chưa gán).",
+                "Chọn dòng video đã đăng thủ công (bỏ qua video tạo bằng link và dòng Chưa gán).",
                 "warning")
             return
         self.refresh(keep_page=True)
@@ -159,7 +180,8 @@ class QueuePage(QWidget):
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)
-        self._page_rows = self.pager.page_rows(getattr(self, "_all_rows", []))
+        self._page_rows = self.pager.page_rows(
+            self.sorter.apply(getattr(self, "_all_rows", [])))
         for task in self._page_rows:
             row = self.table.rowCount()
             self.table.insertRow(row)

@@ -3,6 +3,7 @@
 APP_NAME = "MMO App"
 NAV_DASHBOARD = "Tổng quan"
 NAV_ACCOUNTS = "Tài khoản TikTok"
+NAV_GPM_PROFILES = "GPM Profile"
 NAV_VIDEOS = "Thư viện video"
 NAV_CHANNELS = "Kênh theo dõi"
 NAV_QUEUE = "Hàng đợi & lịch đăng"

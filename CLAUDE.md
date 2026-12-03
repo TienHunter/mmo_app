@@ -25,7 +25,8 @@ Trước khi sửa code, đọc `TRANG_THAI_DU_AN.md`. Spec chi tiết nằm ở
   tạo upload task, mở GPM profile và đăng bài.
 - Video đặt tên `{title}_{N}.mp4`; caption trên video `{title} ({part})`.
   Không dùng chữ "Phần" trong caption.
-- Nhận video mới chỉ bằng WebSub. Không thêm lại RSS fallback.
+- Nhận video mới bằng WebSub, kèm fast path đọc thông báo YouTube trong Windows
+  Notification (chỉ kênh đang theo dõi, dedupe với WebSub). Không thêm lại RSS fallback.
 - WebSub chỉ có một scheduler renew; `renew_due()` có lock và chống gửi trùng.
   Không tạo thêm luồng renew song song.
 - Caption cố định + AI (URL/key/model/system prompt) cấu hình chung ở Settings.
@@ -44,6 +45,6 @@ Trước khi sửa code, đọc `TRANG_THAI_DU_AN.md`. Spec chi tiết nằm ở
   phân trang mặc định 100 dòng/trang.
 - Sửa caption: nhớ log `Xử lý xong phần N/M ... sẵn sàng đăng`, caption AI
   hiển thị dưới title, và hashtag vẫn thuộc tài khoản.
-- Sửa pipeline: kiểm tra cả download/process/upload và test video.
+- Sửa pipeline: kiểm tra cả download/process/upload và video dùng link.
 - Thay đổi hành vi/schema/quyết định: cập nhật `TRANG_THAI_DU_AN.md` cùng commit.
 - Không commit hoặc push nếu người dùng chưa yêu cầu.

@@ -46,8 +46,11 @@ class Settings:
     split_enabled: bool = True
     split_threshold_seconds: list[int] = field(
         default_factory=lambda: [300, 480, 900, 1080])
+    split_average_seconds_by_parts: list[int] = field(
+        default_factory=lambda: [0, 0, 0, 0])
     use_vpn_for_youtube: bool = False
     youtube_cookies_path: str = ""
+    youtube_notification_watch: bool = True
     download_quality: str = "best"
     ytdlp_update_mode: str = "off"
     cloudflared_update_mode: str = "off"
@@ -64,6 +67,7 @@ class Settings:
     tiktok_publish_enabled: bool = False
     tiktok_cdp_url: str = ""
     gpm_api_url: str = DEFAULT_GPM_API_URL
+    gpm_exe_path: str = r"C:\Users\KATANA\AppData\Local\Programs\GPMLogin\GPMLogin.exe"
     gpm_reclaim_profile_in_use: bool = True
     max_download_workers: int = 2
     max_process_workers: int = 1

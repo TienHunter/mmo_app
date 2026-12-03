@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 13
 
 
 class Database:
@@ -76,6 +76,8 @@ class Database:
                 "ai_api_key": "TEXT NOT NULL DEFAULT ''",
                 "ai_model": "TEXT NOT NULL DEFAULT ''",
                 "ai_system_prompt": "TEXT NOT NULL DEFAULT ''",
+                "trim_start_seconds": "INTEGER NOT NULL DEFAULT 0",
+                "trim_end_seconds": "INTEGER NOT NULL DEFAULT 0",
             }
             for name, declaration in account_additions.items():
                 if name not in account_columns:
@@ -84,12 +86,42 @@ class Database:
             source_additions = {
                 "segment_seconds": "INTEGER",
                 "zoom_percent": "INTEGER NOT NULL DEFAULT 100",
-                "speed": "REAL NOT NULL DEFAULT 1.0",
+                "speed": "REAL NOT NULL DEFAULT 0",
                 "background_path": "TEXT NOT NULL DEFAULT ''",
+                "video_type": "TEXT NOT NULL DEFAULT 'all'",
+                "skip_hours": "TEXT NOT NULL DEFAULT ''",
+                "post_weekdays": "TEXT NOT NULL DEFAULT ''",
+                "follow_account": "INTEGER NOT NULL DEFAULT 1",
+                "zoom_width_percent": "INTEGER NOT NULL DEFAULT 100",
+                "zoom_height_percent": "INTEGER NOT NULL DEFAULT 100",
+                "trim_start_seconds": "INTEGER NOT NULL DEFAULT 0",
+                "trim_end_seconds": "INTEGER NOT NULL DEFAULT 0",
             }
+            if "video_type" not in source_columns:
+                # Per-channel speed was unused before this migration; existing
+                # default 1.0 rows must inherit the TikTok account speed.
+                connection.execute("UPDATE channel_route_sources SET speed=0")
             for name, declaration in source_additions.items():
                 if name not in source_columns:
                     connection.execute(f"ALTER TABLE channel_route_sources ADD COLUMN {name} {declaration}")
+            if "follow_account" not in source_columns:
+                # Rows with a custom speed used to inherit zoom/trim from the
+                # account; snapshot those values so the new flag keeps behavior.
+                connection.execute(
+                    """UPDATE channel_route_sources SET follow_account=0,
+                         zoom_width_percent=COALESCE((SELECT a.zoom_width_percent
+                           FROM channel_routes r JOIN tiktok_accounts a ON a.id=r.account_id
+                           WHERE r.id=channel_route_sources.route_id),100),
+                         zoom_height_percent=COALESCE((SELECT a.zoom_height_percent
+                           FROM channel_routes r JOIN tiktok_accounts a ON a.id=r.account_id
+                           WHERE r.id=channel_route_sources.route_id),100),
+                         trim_start_seconds=COALESCE((SELECT a.trim_start_seconds
+                           FROM channel_routes r JOIN tiktok_accounts a ON a.id=r.account_id
+                           WHERE r.id=channel_route_sources.route_id),0),
+                         trim_end_seconds=COALESCE((SELECT a.trim_end_seconds
+                           FROM channel_routes r JOIN tiktok_accounts a ON a.id=r.account_id
+                           WHERE r.id=channel_route_sources.route_id),0)
+                       WHERE speed > 0""")
             task_columns = {row["name"] for row in connection.execute("PRAGMA table_info(upload_tasks)")}
             if "is_test" not in task_columns:
                 connection.execute(

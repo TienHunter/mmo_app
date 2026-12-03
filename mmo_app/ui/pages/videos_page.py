@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ..components import CopyableTable, TablePager
+from ..components import CopyableTable, TablePager, TableSorter
 from ..services.repository import UIRepository, VIDEO_STATUS_LABELS, format_local_time
 
 
@@ -87,19 +87,41 @@ class VideosPage(QWidget):
         filters.addWidget(search_button)
         layout.addLayout(filters)
 
-        self.table = CopyableTable(0, 6)
+        self.table = CopyableTable(0, 7)
         self.table.setHorizontalHeaderLabels([
-            "Tiêu đề", "Kênh", "Trạng thái", "Tiến độ", "Cập nhật", "Caption"])
+            "Tiêu đề", "Kênh", "Kênh TikTok", "Trạng thái", "Tiến độ",
+            "Cập nhật", "Caption"])
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(False)
-        for index, width in enumerate((300, 150, 110, 80, 140, 320)):
+        for index, width in enumerate((300, 150, 150, 110, 80, 140, 320)):
             self.table.setColumnWidth(index, width)
         layout.addWidget(self.table, 1)
         self.pager = TablePager()
         self.pager.page_changed.connect(self._render_page)
         layout.addWidget(self.pager)
+        self.sorter = TableSorter(
+            self.table, self._sort_text, self._sort_changed)
+
+    def _sort_text(self, video: dict, column: int) -> str:
+        if column == 0:
+            return video["title"] or video["youtube_video_id"]
+        if column == 1:
+            return video["channel_title"] or video["channel_id"] or ""
+        if column == 2:
+            return video["account_name"] or ""
+        if column == 3:
+            return VIDEO_STATUS_LABELS.get(video["status"], video["status"])
+        if column == 4:
+            return str(self._PROGRESS.get(video["status"], 0))
+        if column == 5:
+            return format_local_time(video["updated_at"])
+        return video["caption"] or ""
+
+    def _sort_changed(self) -> None:
+        self.pager.reset()
+        self._render_page()
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -145,7 +167,8 @@ class VideosPage(QWidget):
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)
-        for video in self.pager.page_rows(getattr(self, "_all_rows", [])):
+        rows = self.sorter.apply(getattr(self, "_all_rows", []))
+        for video in self.pager.page_rows(rows):
             row = self.table.rowCount()
             self.table.insertRow(row)
             title_item = QTableWidgetItem(video["title"] or video["youtube_video_id"])
@@ -154,8 +177,9 @@ class VideosPage(QWidget):
             progress = self._PROGRESS.get(status, 0)
             self.table.setItem(row, 0, title_item)
             self.table.setItem(row, 1, QTableWidgetItem(video["channel_title"] or video["channel_id"] or ""))
-            self.table.setItem(row, 2, QTableWidgetItem(VIDEO_STATUS_LABELS.get(status, status)))
-            self.table.setItem(row, 3, QTableWidgetItem(f"{progress}%"))
-            self.table.setItem(row, 4, QTableWidgetItem(format_local_time(video["updated_at"])))
-            self.table.setItem(row, 5, QTableWidgetItem(video["caption"] or ""))
+            self.table.setItem(row, 2, QTableWidgetItem(video["account_name"] or ""))
+            self.table.setItem(row, 3, QTableWidgetItem(VIDEO_STATUS_LABELS.get(status, status)))
+            self.table.setItem(row, 4, QTableWidgetItem(f"{progress}%"))
+            self.table.setItem(row, 5, QTableWidgetItem(format_local_time(video["updated_at"])))
+            self.table.setItem(row, 6, QTableWidgetItem(video["caption"] or ""))
         self.table.resizeRowsToContents()

@@ -31,6 +31,13 @@ Một `upload_tasks` cần có:
 - CDP dạng `ws://` được đổi sang HTTP endpoint khi có thể để tránh lỗi
   transfer file lớn.
 
+## 3b. Warm-up extension
+
+Trước khi mở bất kỳ trang TikTok nào (kể cả guard region), app mở một tab
+trống và chờ `TIKTOK_PROFILE_WARMUP_MS` (10 giây) rồi đóng tab. Mục đích: GPM
+báo CDP xong trước khi Chrome nạp xong extension của profile; Proton VPN cần
+nạp/auto-connect trước, nếu không TikTok nhận exit IP gốc.
+
 ## 4. Guard region
 
 Chỉ chạy khi `account.region` không trống:
@@ -57,7 +64,7 @@ Chạy trước mỗi lần thử upload của job tự động (không áp cho 
 
 ## 6. Mở trang upload và chọn file
 
-- URL: `https://www.tiktok.com/tiktokstudio/upload`.
+- URL: `https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video`.
 - Ưu tiên `input[type="file"]` (kể cả hidden), fallback nút
   `[data-e2e="select_video_button"]` / file chooser.
 - File có đường dẫn tuyệt đối nhưng không tồn tại: lỗi ngay.

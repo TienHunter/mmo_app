@@ -22,6 +22,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
+from ...services import GpmLoginClient, save_gpm_profiles_cache
+from ...settings import DEFAULT_GPM_API_URL
 from ..components import show_toast
 
 
@@ -31,6 +33,7 @@ _DEFAULT_SPLIT_THRESHOLDS = (300, 480, 900, 1080)
 class SettingsPage(QWidget):
     binary_versions_checked = Signal(str, object)
     binary_install_finished = Signal(str, bool, str)
+    gpm_profiles_loaded = Signal(bool, str)
 
     def __init__(self, application: Application):
         super().__init__()
@@ -41,6 +44,7 @@ class SettingsPage(QWidget):
             self._on_binary_versions_checked)
         self.binary_install_finished.connect(
             self._on_binary_install_finished)
+        self.gpm_profiles_loaded.connect(self._on_gpm_profiles_loaded)
 
     def _build(self) -> None:
         outer = QVBoxLayout(self)
@@ -81,6 +85,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_split())
         layout.addWidget(self._build_tracking())
         layout.addWidget(self._build_caption())
+        layout.addWidget(self._build_gpm())
         layout.addWidget(self._build_system())
         layout.addStretch()
 
@@ -115,14 +120,34 @@ class SettingsPage(QWidget):
     def _build_split(self) -> QFrame:
         card, form = self._section("Cắt video tự động")
         self.split_thresholds: list[QSpinBox] = []
+        self.split_averages: list[tuple[QSpinBox, QSpinBox]] = []
         for index, default in enumerate(_DEFAULT_SPLIT_THRESHOLDS):
-            box = QSpinBox()
-            box.setRange(10, 21600)
-            box.setSingleStep(30)
-            box.setSuffix(" giây")
-            box.setValue(default)
-            self.split_thresholds.append(box)
-            form.addRow(f"Chia {index + 2} phần từ", box)
+            parts = index + 2
+            threshold = QSpinBox()
+            threshold.setRange(10, 21600)
+            threshold.setSingleStep(30)
+            threshold.setSuffix(" giây")
+            threshold.setValue(default)
+            self.split_thresholds.append(threshold)
+
+            minutes = QSpinBox()
+            minutes.setRange(0, 999)
+            minutes.setSuffix(" phút")
+            seconds = QSpinBox()
+            seconds.setRange(0, 59)
+            seconds.setSuffix(" giây")
+            self.split_averages.append((minutes, seconds))
+
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            row_layout.addWidget(threshold)
+            row_layout.addWidget(QLabel("trung bình"))
+            row_layout.addWidget(minutes)
+            row_layout.addWidget(seconds)
+            row_layout.addStretch()
+            form.addRow(f"Chia {parts} phần từ", row)
         reset = QPushButton("Mặc định")
         reset.setToolTip("Đặt lại 4 mốc về 300 / 480 / 900 / 1080 giây")
         reset.clicked.connect(self._reset_split_thresholds)
@@ -132,7 +157,9 @@ class SettingsPage(QWidget):
             "(thời lượng gốc ÷ speed). Mặc định 300/480/900/1080 giây: dưới 300s "
             "thành 1 phần, từ 300s thành 2, từ 480s thành 3, từ 900s thành 4, "
             "từ 1080s thành 5 phần. Tắt chia phần trong cấu hình tài khoản thì "
-            "luôn còn 1 phần."
+            "luôn còn 1 phần. Thời gian trung bình (phút:giây) đặt riêng cho từng "
+            "case 2/3/4/5 phần: 0:00 = tắt; khi đặt, tổng giữ lại = giá trị × số "
+            "phần (sau speed và cắt đầu/cuối), phần dư cuối video bị bỏ."
         )
         hint.setWordWrap(True)
         hint.setObjectName("muted")
@@ -194,6 +221,21 @@ class SettingsPage(QWidget):
         quality_hint.setWordWrap(True)
         quality_hint.setObjectName("muted")
         form.addRow("", quality_hint)
+        self.youtube_notification_watch = QCheckBox(
+            "Tải sớm theo thông báo YouTube trên Windows")
+        self.youtube_notification_watch.setToolTip(
+            "Đọc thông báo YouTube trong Windows Notification (Chrome, Edge, Cốc Cốc) "
+            "để tải video ngay khi thông báo tới, kể cả khi WebSub chậm hơn. "
+            "Chỉ áp dụng cho kênh đang theo dõi; video trùng với WebSub tự bỏ qua.")
+        form.addRow("", self.youtube_notification_watch)
+        notify_hint = QLabel(
+            "Bật mục này để kiểm tra thông báo YouTube mỗi 3 giây và tải trước "
+            "khi WebSub push tới. Trình duyệt cần bật thông báo cho YouTube; "
+            "nếu không có thông báo, WebSub vẫn là nguồn chính."
+        )
+        notify_hint.setWordWrap(True)
+        notify_hint.setObjectName("muted")
+        form.addRow("", notify_hint)
         return card
 
     def _build_caption(self) -> QFrame:
@@ -238,6 +280,82 @@ class SettingsPage(QWidget):
         for widget in (self.ai_api_url, self.ai_api_key, self.ai_model, self.ai_system_prompt):
             widget.setEnabled(not is_fixed)
 
+    def _build_gpm(self) -> QFrame:
+        card, form = self._section("GPM profile")
+        self.gpm_exe_path = QLineEdit()
+        self.gpm_exe_path.setPlaceholderText(
+            r"C:\Users\<user>\AppData\Local\Programs\GPMLogin\GPMLogin.exe")
+        form.addRow("Đường dẫn GPMLogin.exe",
+                    self._file_row(self.gpm_exe_path))
+        self.gpm_api_url = QLineEdit()
+        form.addRow("GPM API URL", self.gpm_api_url)
+        self.gpm_reclaim = QCheckBox("Tự đóng/mở lại profile GPM khi đang bận")
+        form.addRow("", self.gpm_reclaim)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        self.gpm_load_profiles = QPushButton("Tải danh sách profile")
+        self.gpm_load_profiles.clicked.connect(self._load_gpm_profiles)
+        row_layout.addWidget(self.gpm_load_profiles)
+        row_layout.addStretch()
+        form.addRow("", row)
+        self.gpm_profiles = QPlainTextEdit()
+        self.gpm_profiles.setReadOnly(True)
+        self.gpm_profiles.setFixedHeight(110)
+        self.gpm_profiles.setPlaceholderText(
+            "Danh sách profile (tên — ID) đọc từ GPM Login đang chạy.")
+        form.addRow("Danh sách profile", self.gpm_profiles)
+        hint = QLabel(
+            "Lưu đường dẫn GPMLogin.exe để app tự đọc cổng API thật trong "
+            "api_port.dat cạnh file exe và cập nhật GPM API URL. App không tự "
+            "mở GPMLogin; hãy mở GPMLogin trước khi tải danh sách profile."
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        form.addRow("", hint)
+        return card
+
+    def _load_gpm_profiles(self) -> None:
+        api_url = GpmLoginClient.api_url_with_local_port(
+            self.gpm_api_url.text().strip() or DEFAULT_GPM_API_URL,
+            self.gpm_exe_path.text().strip())
+        self.gpm_load_profiles.setEnabled(False)
+        if not self.gpm_profiles.toPlainText().strip():
+            self.gpm_profiles.setPlainText("Đang tải danh sách profile…")
+        threading.Thread(
+            target=self._load_gpm_profiles_worker,
+            args=(api_url,),
+            name="gpm-profiles",
+            daemon=True,
+        ).start()
+
+    def _load_gpm_profiles_worker(self, api_url: str) -> None:
+        try:
+            profiles = GpmLoginClient(api_url).list_profiles()
+        except Exception as exc:
+            self.gpm_profiles_loaded.emit(False, str(exc))
+            return
+        save_gpm_profiles_cache(self.application.settings, profiles)
+        lines = [
+            f"{profile.get('name') or '(không tên)'}  —  {profile.get('id') or ''}"
+            for profile in profiles
+        ]
+        self.gpm_profiles_loaded.emit(
+            True, "\n".join(lines) if lines else "GPM Login chưa có profile nào.")
+
+    def _on_gpm_profiles_loaded(self, ok: bool, text: str) -> None:
+        self.gpm_load_profiles.setEnabled(True)
+        if ok:
+            self.gpm_profiles.setPlainText(text)
+        elif self.gpm_profiles.toPlainText().strip() in {
+                "", "Đang tải danh sách profile…"}:
+            self.gpm_profiles.setPlainText(
+                f"Không tải được danh sách profile: {text}")
+        show_toast(
+            self, "Đã tải danh sách profile GPM." if ok
+            else f"Lỗi tải danh sách GPM: {text}",
+            "success" if ok else "error", 6000)
+
     def _build_system(self) -> QFrame:
         card, form = self._section("Hệ thống")
         self.video_encoder = QComboBox()
@@ -257,10 +375,6 @@ class SettingsPage(QWidget):
         encoder_hint.setWordWrap(True)
         encoder_hint.setObjectName("muted")
         form.addRow("", encoder_hint)
-        self.gpm_api_url = QLineEdit()
-        form.addRow("GPM API URL", self.gpm_api_url)
-        self.gpm_reclaim = QCheckBox("Tự đóng/mở lại profile GPM khi đang bận")
-        form.addRow("", self.gpm_reclaim)
         self.ytdlp_update_mode = QComboBox()
         self._fill_update_modes(self.ytdlp_update_mode)
         form.addRow("Cập nhật yt-dlp", self.ytdlp_update_mode)
@@ -440,6 +554,12 @@ class SettingsPage(QWidget):
         if path:
             edit.setText(path)
 
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        # Tunnel may have been created or recreated since the page was built.
+        self.quick_tunnel_status.setText(
+            self.application.tunnel.status_text())
+
     def _load(self) -> None:
         s = self.application.settings
         self.download_dir.setText(s.download_dir)
@@ -449,6 +569,12 @@ class SettingsPage(QWidget):
         for index, box in enumerate(self.split_thresholds):
             if index < len(thresholds):
                 box.setValue(int(thresholds[index]))
+        averages = list(
+            getattr(s, "split_average_seconds_by_parts", None) or [])
+        for index, (minutes, seconds) in enumerate(self.split_averages):
+            total = max(0, int(averages[index] if index < len(averages) else 0))
+            minutes.setValue(total // 60)
+            seconds.setValue(total % 60)
         self.public_domain.setText(s.public_domain)
         self.webhook_host.setText(s.webhook_host)
         self.webhook_port.setValue(s.webhook_port)
@@ -462,6 +588,8 @@ class SettingsPage(QWidget):
             0, self.cloudflared_update_mode.findData(
                 s.cloudflared_update_mode)))
         self.youtube_cookies.setText(s.youtube_cookies_path)
+        self.youtube_notification_watch.setChecked(
+            bool(s.youtube_notification_watch))
         self.download_quality.setCurrentIndex(
             max(0, self.download_quality.findData(s.download_quality)))
         self.caption_mode.setCurrentIndex(max(0, self.caption_mode.findData(s.caption_mode)))
@@ -472,6 +600,7 @@ class SettingsPage(QWidget):
         self.ai_system_prompt.setPlainText(s.ai_system_prompt)
         self._sync_caption_fields()
         self.video_encoder.setCurrentIndex(max(0, self.video_encoder.findData(s.video_encoder)))
+        self.gpm_exe_path.setText(s.gpm_exe_path)
         self.gpm_api_url.setText(s.gpm_api_url)
         self.gpm_reclaim.setChecked(bool(s.gpm_reclaim_profile_in_use))
         self.max_download_workers.setValue(int(s.max_download_workers))
@@ -495,6 +624,9 @@ class SettingsPage(QWidget):
         s.output_dir = self.output_dir.text().strip()
         s.notification_bell_seconds = self.notification_bell_seconds.value()
         s.split_threshold_seconds = [box.value() for box in self.split_thresholds]
+        s.split_average_seconds_by_parts = [
+            minutes.value() * 60 + seconds.value()
+            for minutes, seconds in self.split_averages]
         s.public_domain = self.public_domain.text().strip().rstrip("/")
         s.webhook_host = self.webhook_host.text().strip() or "127.0.0.1"
         s.webhook_port = self.webhook_port.value()
@@ -503,6 +635,7 @@ class SettingsPage(QWidget):
         s.cloudflared_update_mode = (
             self.cloudflared_update_mode.currentData() or "off")
         s.youtube_cookies_path = cookies_path
+        s.youtube_notification_watch = self.youtube_notification_watch.isChecked()
         s.download_quality = self.download_quality.currentData() or "best"
         s.caption_mode = self.caption_mode.currentData() or "fixed"
         s.caption_text = self.caption_text.toPlainText().strip()
@@ -511,7 +644,11 @@ class SettingsPage(QWidget):
         s.ai_model = self.ai_model.text().strip()
         s.ai_system_prompt = self.ai_system_prompt.toPlainText().strip()
         s.video_encoder = self.video_encoder.currentData()
-        s.gpm_api_url = self.gpm_api_url.text().strip() or "http://127.0.0.1:9495/api/v1"
+        s.gpm_exe_path = self.gpm_exe_path.text().strip()
+        api_url = self.gpm_api_url.text().strip() or DEFAULT_GPM_API_URL
+        s.gpm_api_url = GpmLoginClient.api_url_with_local_port(
+            api_url, s.gpm_exe_path)
+        self.gpm_api_url.setText(s.gpm_api_url)
         s.gpm_reclaim_profile_in_use = self.gpm_reclaim.isChecked()
         s.max_download_workers = self.max_download_workers.value()
         s.max_process_workers = self.max_process_workers.value()
@@ -519,6 +656,7 @@ class SettingsPage(QWidget):
         s.failed_job_policy = self.failed_job_policy.currentData() or "retry"
         s.save()
         self.application.refresh_binary_update_schedule()
+        self.application.refresh_youtube_notification_watch()
         if websub_changed and self.application.started:
             self.application.restart_websub()
         show_toast(self, "Đã lưu cài đặt.", "success")

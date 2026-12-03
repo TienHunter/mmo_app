@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ...services import YouTubeService, local_today
+from ...services import YouTubeService, load_gpm_profiles_cache, local_today
 from ..components import EmptyState, StatusBadge, show_toast
 from ..dialogs import AccountDialog
 from ..services.repository import UIRepository
@@ -23,23 +23,23 @@ def _flag(value, fallback: bool) -> bool:
     return fallback if value is None else bool(value)
 
 
-class _TestVideoSignals(QObject):
+class _VideoLinkSignals(QObject):
     finished = Signal(int, str)
     failed = Signal(str)
 
 
-class _TestVideoWorker(QRunnable):
+class _VideoLinkWorker(QRunnable):
     def __init__(self, youtube: YouTubeService, url: str, account_id: int, account_name: str):
         super().__init__()
         self.youtube = youtube
         self.url = url
         self.account_id = account_id
         self.account_name = account_name
-        self.signals = _TestVideoSignals()
+        self.signals = _VideoLinkSignals()
 
     def run(self) -> None:
         try:
-            media_id = self.youtube.queue_test_video(self.url, self.account_id)
+            media_id = self.youtube.queue_video_link(self.url, self.account_id)
         except Exception as exc:
             self.signals.failed.emit(str(exc))
         else:
@@ -51,7 +51,7 @@ class AccountsPage(QWidget):
         super().__init__()
         self.application = application
         self.repository = UIRepository(application.database)
-        self._test_workers: list[_TestVideoWorker] = []
+        self._video_link_workers: list[_VideoLinkWorker] = []
         self._build()
         self.refresh()
 
@@ -154,7 +154,13 @@ class AccountsPage(QWidget):
         else:
             global_mode = self.application.settings.caption_mode
             caption_label = f"theo chung ({'AI' if global_mode == 'ai' else 'cố định'})"
+        trim_start = int(account.get("trim_start_seconds") or 0)
+        trim_end = int(account.get("trim_end_seconds") or 0)
+        trim_note = (
+            f"Bỏ đầu {trim_start}s · Bỏ cuối {trim_end}s · "
+            if trim_start or trim_end else "")
         processing = QLabel(
+            f"{trim_note}"
             f"Tốc độ {float(account.get('speed') or 1.0):g}x  ·  "
             f"Zoom {account.get('zoom_width_percent', 100)}×{account.get('zoom_height_percent', 100)}%  ·  "
             f"Caption {caption_label}  ·  "
@@ -178,10 +184,10 @@ class AccountsPage(QWidget):
 
         controls = QHBoxLayout()
         controls.addStretch()
-        test = QPushButton("Test video")
-        test.setToolTip("Nhập link YouTube để cắt thử vào đúng thư mục của tài khoản này.")
-        test.clicked.connect(lambda _=False, a=account: self._test_video(a))
-        controls.addWidget(test)
+        link = QPushButton("Dùng link video")
+        link.setToolTip("Dán link YouTube để tải và xử lý video vào đúng thư mục của tài khoản này.")
+        link.clicked.connect(lambda _=False, a=account: self._queue_video_link(a))
+        controls.addWidget(link)
         edit = QPushButton("Sửa")
         edit.clicked.connect(lambda _=False, a=account: self._edit_account(a))
         controls.addWidget(edit)
@@ -208,8 +214,14 @@ class AccountsPage(QWidget):
             "output_dir": settings.output_dir,
         }
 
+    def _gpm_profiles(self) -> list[dict]:
+        """Last loaded GPM profile list, so the dialog works while GPM is closed."""
+        return load_gpm_profiles_cache(self.application.settings)
+
     def _add_account(self) -> None:
-        dialog = AccountDialog(defaults=self._account_defaults(), parent=self)
+        dialog = AccountDialog(
+            defaults=self._account_defaults(), parent=self,
+            gpm_profiles=self._gpm_profiles())
         if dialog.exec() != AccountDialog.Accepted:
             return
         values = dialog.values()
@@ -241,13 +253,17 @@ class AccountsPage(QWidget):
             values["ai_api_key"],
             values["ai_model"],
             values["ai_system_prompt"],
+            values["trim_start_seconds"],
+            values["trim_end_seconds"],
         )
 
     def _clone_account(self, account: dict) -> None:
         copied = dict(account)
         copied["name"] = f"{account.get('name') or 'TikTok'} (bản sao)"
         copied["gpm_profile_id"] = ""
-        dialog = AccountDialog(copied, self._account_defaults(), self)
+        dialog = AccountDialog(
+            copied, self._account_defaults(), self,
+            gpm_profiles=self._gpm_profiles())
         if dialog.exec() != AccountDialog.Accepted:
             return
         values = dialog.values()
@@ -261,7 +277,9 @@ class AccountsPage(QWidget):
         )
 
     def _edit_account(self, account: dict) -> None:
-        dialog = AccountDialog(account, self._account_defaults(), self)
+        dialog = AccountDialog(
+            account, self._account_defaults(), self,
+            gpm_profiles=self._gpm_profiles())
         if dialog.exec() != AccountDialog.Accepted:
             return
         values = dialog.values()
@@ -289,14 +307,16 @@ class AccountsPage(QWidget):
             values["ai_model"],
             values["ai_system_prompt"],
             values["region"],
+            values["trim_start_seconds"],
+            values["trim_end_seconds"],
         )
         self.refresh()
         show_toast(self, f"Đã cập nhật tài khoản {values['name']}.", "success")
 
-    def _test_video(self, account: dict) -> None:
+    def _queue_video_link(self, account: dict) -> None:
         url, accepted = QInputDialog.getText(
             self,
-            f"Test video – {account['name']}",
+            f"Dùng link video – {account['name']}",
             "Dán link video YouTube:",
         )
         if not accepted or not url.strip():
@@ -306,23 +326,23 @@ class AccountsPage(QWidget):
         except ValueError as exc:
             show_toast(self, str(exc), "warning")
             return
-        worker = _TestVideoWorker(
+        worker = _VideoLinkWorker(
             self.application.youtube, url.strip(), int(account["id"]),
             account["name"] or "")
-        worker.signals.finished.connect(self._test_video_queued)
-        worker.signals.failed.connect(self._test_video_failed)
-        self._test_workers.append(worker)
+        worker.signals.finished.connect(self._video_link_queued)
+        worker.signals.failed.connect(self._video_link_failed)
+        self._video_link_workers.append(worker)
         QThreadPool.globalInstance().start(worker)
 
     @Slot(int, str)
-    def _test_video_queued(self, _media_id: int, account_name: str) -> None:
-        message = f"Đã thêm video test cho {account_name} vào hàng đợi."
+    def _video_link_queued(self, _media_id: int, account_name: str) -> None:
+        message = f"Đã thêm video từ link cho {account_name} vào hàng đợi."
         if not self.application.is_running:
             message += " Bấm Bắt đầu để pipeline xử lý."
         show_toast(self, message, "success")
 
     @Slot(str)
-    def _test_video_failed(self, message: str) -> None:
+    def _video_link_failed(self, message: str) -> None:
         show_toast(self, message, "error")
 
     def _toggle_account(self, account: dict) -> None:

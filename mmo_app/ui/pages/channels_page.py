@@ -5,7 +5,6 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
-    QInputDialog,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -15,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
+from ...services import post_weekday_names
 from ..components import CopyableTable, EmptyState, TablePager, show_toast
 from ..dialogs import ChannelDialog
 from ..services.repository import UIRepository
@@ -38,10 +38,36 @@ def column_widths_from_setting(raw) -> list[int]:
 def _processing_label(channel: dict) -> str:
     if not channel["account_name"]:
         return "Chưa gán"
-    speed = float(channel.get("account_speed") or 1.0)
-    zoom_width = channel.get("account_zoom_width") or 100
-    zoom_height = channel.get("account_zoom_height") or 100
-    return f"{speed:g}x · {zoom_width}×{zoom_height}%"
+    follow = channel.get("follow_account")
+    follow = True if follow is None else bool(follow)
+    if follow:
+        speed = float(channel.get("account_speed") or 1.0)
+        zoom_width = channel.get("account_zoom_width") or 100
+        zoom_height = channel.get("account_zoom_height") or 100
+        trim_start = int(channel.get("account_trim_start") or 0)
+        trim_end = int(channel.get("account_trim_end") or 0)
+    else:
+        speed = float(
+            channel.get("route_speed") or channel.get("account_speed") or 1.0)
+        zoom_width = channel.get("route_zoom_width") or 100
+        zoom_height = channel.get("route_zoom_height") or 100
+        trim_start = int(channel.get("route_trim_start") or 0)
+        trim_end = int(channel.get("route_trim_end") or 0)
+    label = f"{speed:g}x · {zoom_width}×{zoom_height}%"
+    if trim_start or trim_end:
+        label += f" · bỏ {trim_start}/{trim_end}s"
+    skip_hours = channel.get("skip_hours") or ""
+    if skip_hours:
+        label += f" · tránh {skip_hours}"
+    post_weekdays = channel.get("post_weekdays") or ""
+    if post_weekdays:
+        label += f" · đăng {post_weekday_names(post_weekdays)}"
+    video_type = channel.get("video_type")
+    if video_type == "long":
+        label += " · chỉ video dài"
+    elif video_type == "short":
+        label += " · chỉ Short"
+    return label
 
 
 def _channel_sort_text(channel: dict, column: int) -> str:
@@ -228,7 +254,16 @@ class ChannelsPage(QWidget):
             values["title"],
             values["source_url"],
             values["account_id"],
-            values["segment_seconds"],
+            segment_seconds=values["segment_seconds"],
+            video_type=values["video_type"],
+            speed=values["speed"],
+            follow_account=values["follow_account"],
+            zoom_width_percent=values["zoom_width_percent"],
+            zoom_height_percent=values["zoom_height_percent"],
+            trim_start_seconds=values["trim_start_seconds"],
+            trim_end_seconds=values["trim_end_seconds"],
+            skip_hours=values["skip_hours"],
+            post_weekdays=values["post_weekdays"],
         )
         self._sync_settings_channels()
         self.application.refresh_websub_subscriptions()
@@ -240,30 +275,29 @@ class ChannelsPage(QWidget):
         if not accounts:
             show_toast(self, "Chưa có tài khoản TikTok để gán.", "warning")
             return
-        labels = [
-            f"{account['name']}  (#{account['id']})" for account in accounts]
-        current = next(
-            (index for index, account in enumerate(accounts)
-             if int(account["id"]) == int(channel.get("account_id") or 0)),
-            0,
-        )
-        label = channel["title"] or channel["channel_id"]
-        selected, accepted = QInputDialog.getItem(
-            self, "Sửa kênh theo dõi",
-            f"Tài khoản TikTok nhận video của {label}:",
-            labels, current, False,
-        )
-        if not accepted:
+        dialog = ChannelDialog(
+            accounts, self.application.youtube.resolve_channel_url, self,
+            channel=channel)
+        if dialog.exec() != ChannelDialog.Accepted:
             return
-        account = accounts[labels.index(selected)]
+        values = dialog.result_values()
+        label = channel["title"] or channel["channel_id"]
         try:
-            self.repository.update_channel_account(
-                channel["channel_id"], int(account["id"]))
-        except ValueError as exc:
+            self.repository.update_channel_settings(
+                channel["channel_id"], int(values["account_id"]),
+                values["video_type"], values["speed"],
+                follow_account=values["follow_account"],
+                zoom_width_percent=values["zoom_width_percent"],
+                zoom_height_percent=values["zoom_height_percent"],
+                trim_start_seconds=values["trim_start_seconds"],
+                trim_end_seconds=values["trim_end_seconds"],
+                skip_hours=values["skip_hours"],
+                post_weekdays=values["post_weekdays"])
+        except (TypeError, ValueError) as exc:
             show_toast(self, str(exc), "error")
             return
         self.refresh()
-        show_toast(self, f"Đã gán kênh {label} cho {account['name']}.", "success")
+        show_toast(self, f"Đã cập nhật cấu hình kênh {label}.", "success")
 
     def _delete_channel(self, channel: dict) -> None:
         label = channel["title"] or channel["channel_id"]
