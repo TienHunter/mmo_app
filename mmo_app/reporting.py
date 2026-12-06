@@ -62,8 +62,8 @@ def build_pipeline_report_rows(database: Database) -> list[PipelineReportRow]:
                    JOIN channel_routes r ON r.id=s.route_id AND r.active=1
                    JOIN tiktok_accounts a ON a.id=r.account_id AND a.active=1
                    WHERE s.channel_id=?
-                   ORDER BY r.id LIMIT 1""",
-                (media["channel_id"],),
+                   ORDER BY (r.account_id = ?) DESC, r.id LIMIT 1""",
+                (media["channel_id"], media["upload_account_id"]),
             ).fetchone()
             artifacts = connection.execute(
                 """SELECT * FROM artifacts

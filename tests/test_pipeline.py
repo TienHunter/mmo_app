@@ -73,8 +73,13 @@ class PipelineDatabaseTests(unittest.TestCase):
         root = Path(self.temp.name)
         self.settings = Settings(data_dir=str(root), download_dir=str(root / "downloads"), output_dir=str(root / "output"))
         self.db = Database(root / "test.db"); self.db.migrate()
+        # Discovery rings the assigned account's bell; tests must not play audio.
+        self._bell_patch = mock.patch.object(
+            services, "play_notification_bell", return_value=True)
+        self._bell_patch.start()
 
     def tearDown(self):
+        self._bell_patch.stop()
         logging.shutdown()
         self.temp.cleanup()
 
@@ -119,6 +124,130 @@ class PipelineDatabaseTests(unittest.TestCase):
             row = connection.execute("SELECT status FROM jobs WHERE id=?", (again["id"],)).fetchone()
         self.assertEqual("retry_wait", row["status"])
 
+    def test_start_holds_unfinished_jobs_until_manual_retry(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Active')").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Upload video')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'rendered','upload_1.mp4')""", (media_id,)).lastrowid
+            task_id = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""", (media_id, artifact_id, account_id)).lastrowid
+        job_id = self.db.enqueue(
+            "upload", media_id, f"upload:{task_id}", json.dumps({"task_id": task_id}))
+        download_id = self.db.enqueue("download", media_id, "download:old")
+        process_id = self.db.enqueue("process", media_id, "process:old")
+        self.assertEqual(3, self.db.hold_unfinished_jobs())
+        self.assertEqual(0, self.db.hold_unfinished_jobs())
+        with self.db.connect() as connection:
+            job = connection.execute(
+                "SELECT status,error_message FROM jobs WHERE id=?", (job_id,)).fetchone()
+            self.assertEqual("manual_action", job["status"])
+            self.assertIn("Thử lại đăng", job["error_message"])
+            self.assertEqual(
+                "pending",
+                connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task_id,)
+                ).fetchone()["status"])
+            for other_id in (download_id, process_id):
+                row = connection.execute(
+                    "SELECT status,error_message FROM jobs WHERE id=?",
+                    (other_id,)).fetchone()
+                self.assertEqual("manual_action", row["status"])
+                self.assertIn("Job chờ sẵn", row["error_message"])
+        self.assertIsNone(self.db.claim("worker", ("upload", "download", "process")))
+        self.assertTrue(UIRepository(self.db).retry_upload_task({"id": task_id}))
+        self.assertEqual("upload", self.db.claim("worker", ("upload",))["kind"])
+
+    def test_queue_cancel_and_retry_upload_task(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Queue')").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Queue video')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'rendered','queue_1.mp4')""", (media_id,)).lastrowid
+            task_id = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""", (media_id, artifact_id, account_id)).lastrowid
+        job_id = self.db.enqueue(
+            "upload", media_id, f"upload:{task_id}", json.dumps({"task_id": task_id}))
+        repository = UIRepository(self.db)
+        task = repository.list_upload_tasks()[0]
+        self.assertTrue(repository.cancel_upload_task(task))
+        with self.db.connect() as connection:
+            self.assertEqual(
+                "cancelled",
+                connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task_id,)
+                ).fetchone()["status"])
+            self.assertEqual(
+                "cancelled",
+                connection.execute(
+                    "SELECT status FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()["status"])
+        self.assertTrue(repository.retry_upload_task(task))
+        with self.db.connect() as connection:
+            self.assertEqual(
+                "pending",
+                connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task_id,)
+                ).fetchone()["status"])
+            self.assertEqual(
+                "queued",
+                connection.execute(
+                    "SELECT status FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()["status"])
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE upload_tasks SET status='posting' WHERE id=?", (task_id,))
+        self.assertFalse(repository.retry_upload_task(task))
+
+    def test_revert_posted_waits_for_manual_retry(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Revert')").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Revert video')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'rendered','revert_1.mp4')""", (media_id,)).lastrowid
+            task_id = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""", (media_id, artifact_id, account_id)).lastrowid
+        job_id = self.db.enqueue(
+            "upload", media_id, f"upload:{task_id}", json.dumps({"task_id": task_id}))
+        self.db.claim("worker", ("upload",))
+        self.db.complete(job_id)
+        with self.db.connect() as connection:
+            connection.execute(
+                """UPDATE upload_tasks SET status='completed',posted_at='x'
+                   WHERE id=?""", (task_id,))
+        repository = UIRepository(self.db)
+        task = repository.list_upload_tasks()[0]
+        self.assertTrue(repository.revert_upload_task_posted(task))
+        with self.db.connect() as connection:
+            self.assertEqual(
+                "pending",
+                connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task_id,)
+                ).fetchone()["status"])
+            self.assertEqual(
+                "completed",
+                connection.execute(
+                    "SELECT status FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()["status"])
+            self.assertEqual("", connection.execute(
+                "SELECT COALESCE(posted_at,'') FROM upload_tasks WHERE id=?",
+                (task_id,)).fetchone()[0])
+        self.assertIsNone(self.db.claim("worker-2", ("upload",)))
+        self.assertTrue(repository.retry_upload_task(task))
+        self.assertEqual("upload", self.db.claim("worker-3", ("upload",))["kind"])
+
     def test_failed_job_policy_controls_job_outcome(self):
         with self.db.connect() as connection:
             media_id = connection.execute(
@@ -134,6 +263,82 @@ class PipelineDatabaseTests(unittest.TestCase):
                 row = connection.execute(
                     "SELECT status FROM jobs WHERE id=?", (job["id"],)).fetchone()
             self.assertEqual(status, row["status"], policy)
+
+    def test_upload_error_cancels_only_the_whole_failed_video(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Upload')").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Upload fail')").lastrowid
+            other_media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Other video')").lastrowid
+            task_ids = []
+            for index in (1, 2):
+                artifact_id = connection.execute(
+                    """INSERT INTO artifacts(media_item_id,kind,path)
+                       VALUES (?,'rendered',?)""",
+                    (media_id, f"fail_{index}.mp4")).lastrowid
+                task_ids.append(connection.execute(
+                    """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                       VALUES (?,?,?)""",
+                    (media_id, artifact_id, account_id)).lastrowid)
+            other_artifact = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'rendered','other_1.mp4')""",
+                (other_media_id,)).lastrowid
+            other_task = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""",
+                (other_media_id, other_artifact, account_id)).lastrowid
+        job_ids = [
+            self.db.enqueue(
+                "upload", media_id, f"upload:{task_id}",
+                json.dumps({"task_id": task_id}))
+            for task_id in task_ids
+        ]
+        other_job = self.db.enqueue(
+            "upload", other_media_id, f"upload:{other_task}",
+            json.dumps({"task_id": other_task}))
+        job = self.db.claim("worker", ("upload",))
+        self.assertEqual(job_ids[0], job["id"])
+        pipeline = PipelineOrchestrator(self.db, self.settings)
+        self.settings.failed_job_policy = "retry"
+        pipeline._handle_job_error(job["id"], "TikTok: lỗi chọn file", "upload")
+        pipeline._stop_video_uploads_after_failure(job, "TikTok: lỗi chọn file")
+        with self.db.connect() as connection:
+            first = connection.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_ids[0],)).fetchone()
+            second = connection.execute(
+                "SELECT status FROM jobs WHERE id=?", (job_ids[1],)).fetchone()
+            other = connection.execute(
+                "SELECT status FROM jobs WHERE id=?", (other_job,)).fetchone()
+            task_statuses = [
+                connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task_id,)
+                ).fetchone()["status"]
+                for task_id in (*task_ids, other_task)
+            ]
+        self.assertEqual("failed", first["status"])
+        self.assertEqual("cancelled", second["status"])
+        self.assertEqual("queued", other["status"])
+        self.assertEqual(["cancelled", "cancelled", "pending"], task_statuses)
+        self.assertEqual(other_job, self.db.claim("worker-2", ("upload",))["id"])
+
+    def test_kill_and_pause_close_every_open_gpm_profile(self):
+        pipeline = PipelineOrchestrator(self.db, self.settings)
+        with mock.patch.object(
+                UploadHandler, "close_all_profiles") as close:
+            pipeline.kill_running_jobs()
+            deadline = time.time() + 2
+            while not close.called and time.time() < deadline:
+                time.sleep(0.01)
+        close.assert_called_once_with(self.db, self.settings)
+
+        app = Application(self.settings)
+        with mock.patch.object(
+                UploadHandler, "close_all_profiles") as close:
+            app.pause()
+        close.assert_called_once_with(app.database, self.settings)
 
     def test_cookie_download_error_does_not_retry(self):
         with self.db.connect() as connection:
@@ -715,6 +920,31 @@ class PipelineDatabaseTests(unittest.TestCase):
             services.play_notification_bell = original
         self.assertEqual([("bell.wav", self.settings.notification_bell_seconds)], played)
 
+    def test_download_start_skips_bell_when_account_bell_disabled(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCnobell')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,notification_sound,bell_enabled) "
+                "VALUES ('TikTok','bell.wav',0)"
+            ).lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('Layout',?)", (account_id,)
+            ).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) VALUES (?,?,?)",
+                (route_id, "UCnobell", "https://youtube.com/@nobell"),
+            )
+        played = []
+        original = services.play_notification_bell
+        try:
+            services.play_notification_bell = (
+                lambda *_args, **_kwargs: played.append(True) or True)
+            DownloadHandler(self.db, self.settings)._notify_download_started(
+                None, "UCnobell", "No bell demo")
+        finally:
+            services.play_notification_bell = original
+        self.assertEqual([], played)
+
     def test_notification_bell_stops_on_demand(self):
         bell = services.NotificationBell(duration_seconds=30)
         with mock.patch("winsound.MessageBeep"), mock.patch("winsound.PlaySound"):
@@ -804,6 +1034,174 @@ class PipelineDatabaseTests(unittest.TestCase):
                 "SELECT message FROM job_events ORDER BY id").fetchall()]
         self.assertTrue(any("Xử lý xong phần 1/2" in message for message in messages))
         self.assertTrue(any("Xử lý xong phần 2/2" in message for message in messages))
+
+    def test_process_starts_upload_for_part_before_rendering_next(self):
+        self.settings.split_enabled = True
+        source = Path(self.temp.name) / "partial_source.mp4"
+        source.write_bytes(b"video")
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCpartial')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Partial')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                "VALUES (?,?,?)",
+                (route_id, "UCpartial", "https://youtube.com/@partial"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,status)
+                   VALUES ('partial0001','UCpartial','Partial demo',
+                           'https://www.youtube.com/watch?v=partial0001','downloaded')"""
+            ).lastrowid
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'downloaded',?)",
+                (media_id, str(source))).lastrowid
+            job = {"id": None, "media_item_id": media_id,
+                   "payload": json.dumps({"artifact_id": artifact_id})}
+        upload_counts = []
+        original_duration = ProcessHandler._duration
+        original_render = ProcessHandler._render
+        try:
+            ProcessHandler._duration = lambda _handler, _source: 600.0
+
+            def fake_render(handler, _source, destination, start, length,
+                            title="", part=1, total_parts=1, options=None):
+                with self.db.connect() as connection:
+                    upload_counts.append(connection.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE kind='upload'"
+                    ).fetchone()[0])
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(b"rendered")
+
+            ProcessHandler._render = fake_render
+            ProcessHandler(self.db, self.settings).run(job)
+        finally:
+            ProcessHandler._duration = original_duration
+            ProcessHandler._render = original_render
+        self.assertGreater(len(upload_counts), 1)
+        self.assertEqual(list(range(len(upload_counts))), upload_counts)
+        with self.db.connect() as connection:
+            tasks = connection.execute(
+                "SELECT COUNT(*) FROM upload_tasks").fetchone()[0]
+            uploads = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='upload'").fetchone()[0]
+        self.assertEqual(len(upload_counts), tasks)
+        self.assertEqual(len(upload_counts), uploads)
+
+    def test_upload_task_marked_posting_is_counted_as_posted(self):
+        task_id, account_id = self._insert_upload_task()
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE upload_tasks SET status='posting' WHERE id=?", (task_id,))
+        calls = []
+        original = UploadHandler._playwright_upload
+        try:
+            UploadHandler._playwright_upload = staticmethod(
+                lambda *args, **kwargs: calls.append(True))
+            UploadHandler(self.db, self.settings).run(
+                {"payload": f'{{"task_id": {task_id}}}'})
+        finally:
+            UploadHandler._playwright_upload = original
+        self.assertEqual([], calls)
+        with self.db.connect() as connection:
+            task = connection.execute(
+                "SELECT status,posted_at FROM upload_tasks WHERE id=?",
+                (task_id,)).fetchone()
+            account = connection.execute(
+                "SELECT posts_today FROM tiktok_accounts WHERE id=?",
+                (account_id,)).fetchone()
+            media = connection.execute(
+                """SELECT m.status FROM media_items m
+                   JOIN upload_tasks u ON u.media_item_id=m.id WHERE u.id=?""",
+                (task_id,)).fetchone()
+        self.assertEqual("completed", task["status"])
+        self.assertTrue(task["posted_at"])
+        self.assertEqual(1, account["posts_today"])
+        self.assertEqual("uploaded", media["status"])
+
+    def test_start_finishes_posting_tasks_left_from_previous_run(self):
+        task_id, account_id = self._insert_upload_task()
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE upload_tasks SET status='posting' WHERE id=?", (task_id,))
+        finished = UploadHandler(
+            self.db, self.settings).finish_posting_tasks()
+        self.assertEqual(1, finished)
+        with self.db.connect() as connection:
+            task = connection.execute(
+                "SELECT status FROM upload_tasks WHERE id=?", (task_id,)).fetchone()
+            account = connection.execute(
+                "SELECT posts_today FROM tiktok_accounts WHERE id=?",
+                (account_id,)).fetchone()
+            media = connection.execute(
+                """SELECT m.status FROM media_items m
+                   JOIN upload_tasks u ON u.media_item_id=m.id WHERE u.id=?""",
+                (task_id,)).fetchone()
+        self.assertEqual("completed", task["status"])
+        self.assertEqual(1, account["posts_today"])
+        self.assertEqual("uploaded", media["status"])
+
+    def test_tiktok_content_tab_is_reused_between_parts(self):
+        class FakePage:
+            def __init__(self, url: str, closed: bool = False):
+                self.url = url
+                self.closed = closed
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+        class FakeContext:
+            def __init__(self, pages):
+                self.pages = pages
+
+        content = FakePage("https://www.tiktok.com/tiktokstudio")
+        upload = FakePage("https://www.tiktok.com/tiktokstudio/upload")
+        closed = FakePage("https://www.tiktok.com/tiktokstudio", closed=True)
+        self.assertFalse(UploadHandler._is_tiktok_content_page(upload))
+        self.assertIs(
+            content,
+            UploadHandler._find_tiktok_content_page(
+                FakeContext([upload, closed, content])))
+        self.assertIsNone(
+            UploadHandler._find_tiktok_content_page(FakeContext([upload])))
+
+    def test_duplicate_check_reuses_the_open_content_tab(self):
+        class FakePage:
+            def __init__(self):
+                self.url = "https://www.tiktok.com/tiktokstudio/content"
+                self.closed = False
+                self.navigated = False
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+            def goto(self, *_args, **_kwargs) -> None:
+                self.navigated = True
+
+            def close(self) -> None:
+                self.closed = True
+
+            def locator(self, _selector):
+                class Locator:
+                    def count(self) -> int:
+                        return 1
+
+                    def nth(self, _index):
+                        return self
+
+                    def inner_text(self, timeout=None) -> str:
+                        return "My Title (2) #tag"
+                return Locator()
+
+        page = FakePage()
+        matched = UploadHandler._recent_post_matches_caption(
+            object(), "My Title (2)\n#tag", page=page)
+        self.assertTrue(matched)
+        self.assertFalse(page.closed)
+        self.assertFalse(page.navigated)
 
     def test_average_part_duration_caps_total_and_drops_tail(self):
         self.settings.split_enabled = True
@@ -1076,8 +1474,9 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual("Test video title", media["title"])
         self.assertEqual("UCtestchannel", media["channel_id"])
         payload = json.loads(job["payload"])
-        self.assertEqual(1, payload["is_test"])
+        self.assertNotIn("is_test", payload)
         self.assertEqual(account_id, payload["test_account_id"])
+        self.assertTrue(str(job["idempotency_key"]).startswith("link:"))
 
     def test_video_link_routes_to_selected_account_without_upload_job(self):
         youtube = YouTubeService(self.db, self.settings)
@@ -1100,6 +1499,162 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(1, task["is_test"])
         self.assertEqual("test_ready", task["status"])
         self.assertEqual(0, upload_jobs)
+
+    def test_link_route_creates_pending_upload_when_account_active(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,caption_text) VALUES ('Link active','Caption')").lastrowid
+            media_id = connection.execute(
+                """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                   VALUES ('linkactive1','UClink','Link active','https://www.youtube.com/watch?v=linkactive1')"""
+            ).lastrowid
+            connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path,segment_index) VALUES (?,'rendered','active.mp4',1)",
+                (media_id,))
+        ProcessHandler(self.db, self.settings)._route_uploads(
+            media_id, "Link active", account_id=account_id)
+        with self.db.connect() as connection:
+            task = connection.execute("SELECT * FROM upload_tasks").fetchone()
+            upload_jobs = connection.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE kind='upload'").fetchone()["c"]
+        self.assertEqual(account_id, task["account_id"])
+        self.assertEqual(0, task["is_test"])
+        self.assertEqual("pending", task["status"])
+        self.assertEqual(1, upload_jobs)
+
+    def test_link_route_skips_upload_task_when_account_inactive(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name,active) VALUES ('Link paused',0)").lastrowid
+            media_id = connection.execute(
+                """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                   VALUES ('linkpaused1','UClink','Link paused','https://www.youtube.com/watch?v=linkpaused1')"""
+            ).lastrowid
+            connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path,segment_index) VALUES (?,'rendered','paused.mp4',1)",
+                (media_id,))
+        ProcessHandler(self.db, self.settings)._route_uploads(
+            media_id, "Link paused", account_id=account_id)
+        with self.db.connect() as connection:
+            tasks = connection.execute(
+                "SELECT COUNT(*) AS c FROM upload_tasks").fetchone()["c"]
+            upload_jobs = connection.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE kind='upload'").fetchone()["c"]
+        self.assertEqual(0, tasks)
+        self.assertEqual(0, upload_jobs)
+
+    def test_link_download_keeps_target_account_for_process(self):
+        output_path = Path(self.settings.download_dir) / "UClink" / "Linked [linkprop001].mp4"
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, exc_type, exc, tb):
+                return False
+            def extract_info(self, url, download=True):
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                output_path.write_bytes(b"mp4")
+                return {"id": "linkprop001", "title": "Linked", "ext": "mp4"}
+            def prepare_filename(self, info):
+                return str(output_path)
+        original_module = sys.modules.get("yt_dlp")
+        original_bell = services.play_notification_bell
+        sys.modules["yt_dlp"] = types.SimpleNamespace(YoutubeDL=FakeYoutubeDL)
+        services.play_notification_bell = lambda *_args, **_kwargs: True
+        try:
+            with self.db.connect() as connection:
+                account_id = connection.execute(
+                    "INSERT INTO tiktok_accounts(name) VALUES ('Link target')").lastrowid
+                media_id = connection.execute(
+                    """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                       VALUES ('linkprop001','UClink','Linked','https://www.youtube.com/watch?v=linkprop001')"""
+                ).lastrowid
+            job_id = self.db.enqueue(
+                "download", media_id, "link:1:linkprop001:1",
+                json.dumps({"test_account_id": account_id}))
+            with self.db.connect() as connection:
+                job = connection.execute(
+                    "SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            DownloadHandler(self.db, self.settings).run(job)
+        finally:
+            services.play_notification_bell = original_bell
+            if original_module is None:
+                sys.modules.pop("yt_dlp", None)
+            else:
+                sys.modules["yt_dlp"] = original_module
+        with self.db.connect() as connection:
+            job = connection.execute(
+                "SELECT * FROM jobs WHERE kind='process' ORDER BY id DESC LIMIT 1").fetchone()
+        payload = json.loads(job["payload"])
+        self.assertNotIn("is_test", payload)
+        self.assertEqual(account_id, payload["test_account_id"])
+
+    def test_video_link_reuses_rendered_files_and_caption(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Link resume')").lastrowid
+            media_id = connection.execute(
+                """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url,caption)
+                   VALUES ('linkresume1','UClink','Linked resume',
+                           'https://www.youtube.com/watch?v=linkresume1','Linked resume\n#tag')"""
+            ).lastrowid
+            rendered = Path(self.temp.name) / "rendered_resume.mp4"
+            rendered.write_bytes(b"mp4")
+            connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path,segment_index)
+                   VALUES (?,'rendered',?,1)""", (media_id, str(rendered)))
+        original = YouTubeService.resolve_video_url
+        try:
+            YouTubeService.resolve_video_url = lambda _self, _url: (
+                "linkresume1", "Linked resume", "UClink")
+            self.assertEqual(
+                media_id,
+                YouTubeService(self.db, self.settings).queue_video_link(
+                    "https://youtu.be/linkresume1", account_id))
+        finally:
+            YouTubeService.resolve_video_url = original
+        with self.db.connect() as connection:
+            pipeline_jobs = connection.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE kind IN ('download','process')").fetchone()["c"]
+            task = connection.execute("SELECT * FROM upload_tasks").fetchone()
+            upload_jobs = connection.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE kind='upload'").fetchone()["c"]
+        self.assertEqual(0, pipeline_jobs)
+        self.assertEqual(1, upload_jobs)
+        self.assertEqual("Linked resume\n#tag", task["caption"])
+
+    def test_video_link_reuses_downloaded_file_and_enqueues_process(self):
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Link processed')").lastrowid
+            media_id = connection.execute(
+                """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
+                   VALUES ('linkfile01','UClink','Linked file',
+                           'https://www.youtube.com/watch?v=linkfile01')"""
+            ).lastrowid
+            source = Path(self.temp.name) / "downloaded_resume.mp4"
+            source.write_bytes(b"mp4")
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'download',?)",
+                (media_id, str(source))).lastrowid
+        original = YouTubeService.resolve_video_url
+        try:
+            YouTubeService.resolve_video_url = lambda _self, _url: (
+                "linkfile01", "Linked file", "UClink")
+            YouTubeService(self.db, self.settings).queue_video_link(
+                "https://youtu.be/linkfile01", account_id)
+        finally:
+            YouTubeService.resolve_video_url = original
+        with self.db.connect() as connection:
+            download_jobs = connection.execute(
+                "SELECT COUNT(*) AS c FROM jobs WHERE kind='download'").fetchone()["c"]
+            job = connection.execute(
+                "SELECT * FROM jobs WHERE kind='process' ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(0, download_jobs)
+        payload = json.loads(job["payload"])
+        self.assertEqual(artifact_id, payload["artifact_id"])
+        self.assertEqual(account_id, payload["test_account_id"])
 
     def test_upload_handler_never_posts_a_test_task(self):
         task_id, account_id = self._insert_upload_task()
@@ -1226,6 +1781,14 @@ class PipelineDatabaseTests(unittest.TestCase):
                 handler._upload_caption("Demo title", 3, account, total_parts=3),
             )
 
+            ProcessHandler._generate_caption = (
+                lambda _self, title, part=1, account=None, total_parts=1:
+                    f"#TagA #POV\nBody cho {title}\n#TagB")
+            self.assertEqual(
+                "Demo title (3)\nBody cho Demo title\n#TagA #POV #TagB",
+                handler._upload_caption("Demo title", 3, account, total_parts=3),
+            )
+
             def boom(*_args, **_kwargs):
                 raise RuntimeError("AI offline")
 
@@ -1233,6 +1796,50 @@ class PipelineDatabaseTests(unittest.TestCase):
             self.assertEqual(
                 "Caption dự phòng",
                 handler._upload_caption("Demo title", 1, account),
+            )
+        finally:
+            ProcessHandler._generate_caption = original
+
+    def test_hashtags_only_account_skips_title_and_caption_text(self):
+        with self.db.connect() as connection:
+            connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,caption_mode,caption_text,hashtags,caption_hashtags_only)
+                   VALUES ('TikTok','fixed','Caption cố định','viral, #review',1)"""
+            )
+            account = connection.execute(
+                "SELECT * FROM tiktok_accounts").fetchone()
+        handler = ProcessHandler(self.db, self.settings)
+        self.assertEqual(
+            "#viral #review",
+            handler._upload_caption("Demo title", 2, account, total_parts=2),
+        )
+
+    def test_hashtags_only_ai_uses_ai_hashtags_then_default(self):
+        with self.db.connect() as connection:
+            connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,caption_mode,hashtags,caption_hashtags_only)
+                   VALUES ('TikTok','ai','#viral #review',1)"""
+            )
+            account = connection.execute(
+                "SELECT * FROM tiktok_accounts").fetchone()
+        handler = ProcessHandler(self.db, self.settings)
+        original = ProcessHandler._generate_caption
+        try:
+            ProcessHandler._generate_caption = (
+                lambda _self, title, part=1, account=None, total_parts=1:
+                    f"Mô tả cho {title}\n#TagA #POV")
+            self.assertEqual(
+                "#TagA #POV",
+                handler._upload_caption("Demo title", 2, account, total_parts=2),
+            )
+            ProcessHandler._generate_caption = (
+                lambda _self, title, part=1, account=None, total_parts=1:
+                    "Không có hashtag")
+            self.assertEqual(
+                "#viral #review",
+                handler._upload_caption("Demo title", 2, account, total_parts=2),
             )
         finally:
             ProcessHandler._generate_caption = original
@@ -1272,6 +1879,302 @@ class PipelineDatabaseTests(unittest.TestCase):
                 "SELECT 1 FROM channel_route_sources WHERE channel_id='UCedit'").fetchone()
         self.assertIsNone(channel)
         self.assertIsNone(source)
+
+    def test_migration_rebuilds_old_unique_channel_route_table(self):
+        path = Path(self.temp.name) / "old_routes.db"
+        raw = sqlite3.connect(path)
+        raw.executescript(
+            """
+CREATE TABLE channels(channel_id TEXT PRIMARY KEY, title TEXT, source_url TEXT,
+ active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE tiktok_accounts(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE channel_routes(id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER);
+CREATE TABLE channel_route_sources(route_id INTEGER NOT NULL,
+ channel_id TEXT NOT NULL, source_url TEXT NOT NULL, segment_seconds INTEGER,
+ zoom_percent INTEGER NOT NULL DEFAULT 100, speed REAL NOT NULL DEFAULT 0,
+ background_path TEXT NOT NULL DEFAULT '', video_type TEXT NOT NULL DEFAULT 'all',
+ skip_hours TEXT NOT NULL DEFAULT '', post_weekdays TEXT NOT NULL DEFAULT '',
+ follow_account INTEGER NOT NULL DEFAULT 1,
+ zoom_width_percent INTEGER NOT NULL DEFAULT 100,
+ zoom_height_percent INTEGER NOT NULL DEFAULT 100,
+ trim_start_seconds INTEGER NOT NULL DEFAULT 0,
+ trim_end_seconds INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(route_id,channel_id), UNIQUE(channel_id));
+INSERT INTO channels(channel_id,title) VALUES ('UCold','Old');
+INSERT INTO tiktok_accounts(id,name) VALUES (1,'A');
+INSERT INTO channel_routes(id,name,account_id) VALUES (1,'R',1);
+INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
+ VALUES (1,'UCold','u','22:00-06:00');
+"""
+        )
+        raw.commit()
+        raw.close()
+        Database(path).migrate()
+        Database(path).migrate()
+        with Database(path).connect() as connection:
+            table_sql = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name='channel_route_sources'"
+            ).fetchone()["sql"]
+            rows = connection.execute(
+                "SELECT route_id,channel_id,skip_hours FROM channel_route_sources"
+            ).fetchall()
+            connection.execute(
+                "INSERT INTO channel_routes(id,name,account_id) VALUES (2,'R2',1)")
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                "VALUES (2,'UCold','u')")
+            shared = connection.execute(
+                "SELECT COUNT(*) FROM channel_route_sources WHERE channel_id='UCold'"
+            ).fetchone()[0]
+        self.assertNotIn("UNIQUE(channel_id)", table_sql)
+        self.assertEqual(1, len(rows))
+        self.assertEqual("22:00-06:00", rows[0]["skip_hours"])
+        self.assertEqual(2, shared)
+
+    def test_channel_can_be_shared_by_two_accounts(self):
+        with self.db.connect() as connection:
+            first = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Shared A')").lastrowid
+            second = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Shared B')").lastrowid
+        repository = UIRepository(self.db)
+        repository.save_channel_route(
+            "UCshared", "Shared channel", "https://youtube.com/@shared", first)
+        repository.save_channel_route(
+            "UCshared", "Shared channel", "https://youtube.com/@shared", second,
+            skip_hours="22:00-06:00", post_weekdays="1")
+        rows = [
+            row for row in repository.list_channels()
+            if row["channel_id"] == "UCshared"]
+        self.assertEqual(2, len(rows))
+        self.assertEqual({first, second}, {row["account_id"] for row in rows})
+        second_row = next(row for row in rows if row["account_id"] == second)
+        self.assertEqual("22:00-06:00", second_row["skip_hours"])
+        self.assertEqual("1", second_row["post_weekdays"])
+        repository.update_channel_settings(
+            "UCshared", first, "long", 0, skip_hours="01:00-02:00",
+            old_account_id=first)
+        rows = [
+            row for row in repository.list_channels()
+            if row["channel_id"] == "UCshared"]
+        by_account = {row["account_id"]: row for row in rows}
+        self.assertEqual("long", by_account[first]["video_type"])
+        self.assertEqual("01:00-02:00", by_account[first]["skip_hours"])
+        self.assertEqual("all", by_account[second]["video_type"])
+        self.assertEqual("22:00-06:00", by_account[second]["skip_hours"])
+        repository.delete_channel("UCshared", second)
+        rows = [
+            row for row in repository.list_channels()
+            if row["channel_id"] == "UCshared"]
+        self.assertEqual(1, len(rows))
+        with self.db.connect() as connection:
+            self.assertIsNotNone(connection.execute(
+                "SELECT 1 FROM channels WHERE channel_id='UCshared'").fetchone())
+        repository.delete_channel("UCshared", first)
+        with self.db.connect() as connection:
+            self.assertIsNone(connection.execute(
+                "SELECT 1 FROM channels WHERE channel_id='UCshared'").fetchone())
+
+    def test_shared_channel_routes_pick_first_accepting_account(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCshare')")
+            first = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Share A')").lastrowid
+            second = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Share B')").lastrowid
+            first_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('A',?)",
+                (first,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (first_route, "UCshare", "https://youtube.com/@share"))
+            second_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('B',?)",
+                (second,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'06:00-12:00')""",
+                (second_route, "UCshare", "https://youtube.com/@share"))
+            youtube = YouTubeService(self.db, self.settings)
+            # 03:00 UTC+7: account A skips, account B wins.
+            at_three = "2026-12-02T20:00:00+00:00"
+            selected = services.select_channel_account(
+                connection, "UCshare", at_three)
+            self.assertEqual(second, selected["id"])
+            self.assertEqual("", youtube._skip_message(
+                connection, "UCshare", at_three))
+            # 08:00 UTC+7: both accept, account A wins by route order.
+            at_eight = "2026-12-03T01:00:00+00:00"
+            selected = services.select_channel_account(
+                connection, "UCshare", at_eight)
+            self.assertEqual(first, selected["id"])
+            connection.execute(
+                "UPDATE channel_route_sources SET skip_hours='22:00-06:00' "
+                "WHERE channel_id='UCshare'")
+            # 23:00 UTC+7: every account rejects, video is skipped.
+            at_night = "2026-12-03T16:00:00+00:00"
+            self.assertIsNone(services.select_channel_account(
+                connection, "UCshare", at_night))
+            self.assertIn("22:00-06:00", youtube._skip_message(
+                connection, "UCshare", at_night))
+
+    def test_download_assigns_the_account_that_accepts_the_video(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCassign')")
+            first = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Assign A')").lastrowid
+            second = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Assign B')").lastrowid
+            first_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('A',?)",
+                (first,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (first_route, "UCassign", "https://youtube.com/@assign"))
+            second_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('B',?)",
+                (second,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                "VALUES (?,?,?)",
+                (second_route, "UCassign", "https://youtube.com/@assign"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,published_at,
+                     status,created_at)
+                   VALUES ('assign00001','UCassign','Assign',
+                           'https://www.youtube.com/watch?v=assign00001',
+                           '2026-12-02T20:00:00+00:00','discovered',
+                           '2026-12-02T20:00:00+00:00')"""
+            ).lastrowid
+        video = Path(self.temp.name) / "assign.mp4"
+        video.write_bytes(b"video")
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        with mock.patch.object(services, "play_notification_bell", return_value=True):
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"id": None, "media_item_id": media_id}, media, {}, video, "both")
+        with self.db.connect() as connection:
+            row = connection.execute(
+                "SELECT status,upload_account_id FROM media_items WHERE id=?",
+                (media_id,)).fetchone()
+            process_jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='process'").fetchone()[0]
+        self.assertEqual("downloaded", row["status"])
+        self.assertEqual(second, row["upload_account_id"])
+        self.assertEqual(1, process_jobs)
+
+    def test_download_skip_hours_skips_video_without_missing_helper(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCskip')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Skip account')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('Skip',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (route_id, "UCskip", "https://youtube.com/@skip"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,
+                     status,created_at)
+                   VALUES ('skip0000001','UCskip','Skip',
+                           'https://www.youtube.com/watch?v=skip0000001',
+                           'discovered','2026-12-02T20:00:00+00:00')"""
+            ).lastrowid
+        video = Path(self.temp.name) / "skip.mp4"
+        video.write_bytes(b"video")
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        DownloadHandler(self.db, self.settings)._finish_download(
+            {"id": None, "media_item_id": media_id}, media, {}, video, "both")
+        with self.db.connect() as connection:
+            row = connection.execute(
+                "SELECT status,error_message FROM media_items WHERE id=?",
+                (media_id,)).fetchone()
+            process_jobs = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='process'").fetchone()[0]
+        self.assertEqual("skipped", row["status"])
+        self.assertIn("bỏ qua khung giờ 00:00-06:00", row["error_message"])
+        self.assertEqual(0, process_jobs)
+
+    def test_download_link_ignores_channel_skip_hours(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UClink')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Link account')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('Link',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (route_id, "UClink", "https://youtube.com/@link"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,
+                     status,created_at)
+                   VALUES ('link0000001','UClink','Link',
+                           'https://www.youtube.com/watch?v=link0000001',
+                           'discovered','2026-12-02T20:00:00+00:00')"""
+            ).lastrowid
+        video = Path(self.temp.name) / "link.mp4"
+        video.write_bytes(b"video")
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        DownloadHandler(self.db, self.settings)._finish_download(
+            {"id": None, "media_item_id": media_id}, media,
+            {"test_account_id": account_id}, video, "both")
+        with self.db.connect() as connection:
+            row = connection.execute(
+                "SELECT status FROM media_items WHERE id=?", (media_id,)
+            ).fetchone()
+            process = connection.execute(
+                "SELECT payload FROM jobs WHERE kind='process'").fetchone()
+        self.assertEqual("downloaded", row["status"])
+        self.assertEqual(account_id, json.loads(process["payload"])["test_account_id"])
+
+    def test_processing_options_follow_the_assigned_account(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCassigned')")
+            first = connection.execute(
+                "INSERT INTO tiktok_accounts(name,speed) VALUES ('First',1.0)").lastrowid
+            second = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,speed,zoom_width_percent,zoom_height_percent)
+                   VALUES ('Second',1.8,120,130)"""
+            ).lastrowid
+            for account_id, name in ((first, 'A'), (second, 'B')):
+                route_id = connection.execute(
+                    "INSERT INTO channel_routes(name,account_id) VALUES (?,?)",
+                    (name, account_id)).lastrowid
+                connection.execute(
+                    "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                    "VALUES (?,?,?)",
+                    (route_id, "UCassigned", "https://youtube.com/@assigned"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,upload_account_id)
+                   VALUES ('assigned001','UCassigned','Assigned',
+                           'https://www.youtube.com/watch?v=assigned001',?)""",
+                (second,)).lastrowid
+        options = ProcessHandler(self.db, self.settings)._processing_options(
+            "UCassigned", media_id=media_id)
+        self.assertEqual(second, options.account_id)
+        self.assertEqual(1.8, options.speed)
+        self.assertEqual((120, 130), options.zoom_pair())
 
     def test_queue_lists_processed_video_without_upload_task(self):
         with self.db.connect() as connection:
@@ -1352,6 +2255,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.settings.max_download_workers = 2
         self.settings.max_process_workers = 1
         self.settings.max_upload_workers = 1
+        self.settings.worker_poll_seconds = 0.05
         media_ids = []
         with self.db.connect() as connection:
             for index in range(4):
@@ -1360,18 +2264,16 @@ class PipelineDatabaseTests(unittest.TestCase):
                        VALUES (?, 'UCparallel', ?)""",
                     (f"parallel{index:03d}", f"Parallel {index}"),
                 ).lastrowid)
-        for index, media_id in enumerate(media_ids):
-            self.db.enqueue(
-                "download", media_id, f"parallel-download-{index}")
         state = {"active": 0, "max": 0}
         state_lock = threading.Lock()
+        both_running = threading.Barrier(2, timeout=2)
 
         class FakeDownload:
             def run(self, _job):
                 with state_lock:
                     state["active"] += 1
                     state["max"] = max(state["max"], state["active"])
-                time.sleep(0.3)
+                both_running.wait()
                 with state_lock:
                     state["active"] -= 1
 
@@ -1379,6 +2281,9 @@ class PipelineDatabaseTests(unittest.TestCase):
         orchestrator.handlers["download"] = FakeDownload()
         try:
             orchestrator.start()
+            for index, media_id in enumerate(media_ids):
+                self.db.enqueue(
+                    "download", media_id, f"parallel-download-{index}")
             deadline = time.time() + 6
             while time.time() < deadline:
                 with self.db.connect() as connection:
@@ -1409,7 +2314,6 @@ class PipelineDatabaseTests(unittest.TestCase):
                 """INSERT INTO media_items(youtube_video_id,channel_id,title,source_url)
                    VALUES ('logvideo001','UClog','Video Log','https://www.youtube.com/watch?v=logvideo001')"""
             ).lastrowid
-        job_id = self.db.enqueue("download", media_id, "download:logvideo001")
         state = {"done": False}
 
         class FakeDownload:
@@ -1420,6 +2324,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         orchestrator.handlers["download"] = FakeDownload()
         try:
             orchestrator.start()
+            job_id = self.db.enqueue("download", media_id, "download:logvideo001")
             deadline = time.time() + 4
             while time.time() < deadline and not state["done"]:
                 time.sleep(0.05)
@@ -1834,7 +2739,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertFalse(services.published_outside_post_weekdays(
             "2026-12-02T15:30:00+00:00", ""))
 
-    def test_discover_skips_videos_published_outside_channel_weekdays(self):
+    def test_discover_skips_videos_received_outside_channel_weekdays(self):
         with self.db.connect() as connection:
             connection.execute("INSERT INTO channels(channel_id) VALUES ('UCday')")
             account_id = connection.execute(
@@ -1850,7 +2755,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         youtube = YouTubeService(self.db, self.settings)
         self.assertTrue(youtube.discover(
             "day00000001", "UCday", "Video thứ 4",
-            "2026-12-02T05:00:00+00:00"))
+            received_at="2026-12-02T05:00:00+00:00"))
         with self.db.connect() as connection:
             media = connection.execute(
                 "SELECT status,error_message FROM media_items WHERE youtube_video_id='day00000001'"
@@ -1862,7 +2767,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(0, jobs)
         self.assertTrue(youtube.discover(
             "day00000002", "UCday", "Video thứ 3",
-            "2026-12-01T05:00:00+00:00"))
+            received_at="2026-12-01T05:00:00+00:00"))
         with self.db.connect() as connection:
             jobs = connection.execute(
                 "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
@@ -1897,7 +2802,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(2, filtered[-1]["count"])
         self.assertEqual(14, len(repository.posting_trend(14, account_a)))
 
-    def test_discover_skips_videos_published_in_channel_skip_hours(self):
+    def test_discover_skips_videos_received_in_channel_skip_hours(self):
         with self.db.connect() as connection:
             connection.execute("INSERT INTO channels(channel_id) VALUES ('UCskip')")
             account_id = connection.execute(
@@ -1913,7 +2818,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         youtube = YouTubeService(self.db, self.settings)
         self.assertTrue(youtube.discover(
             "skip0000001", "UCskip", "Video ban đêm",
-            "2026-12-02T15:30:00+00:00"))
+            received_at="2026-12-02T15:30:00+00:00"))
         with self.db.connect() as connection:
             media = connection.execute(
                 "SELECT status,error_message FROM media_items WHERE youtube_video_id='skip0000001'"
@@ -1925,13 +2830,13 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(0, jobs)
         self.assertTrue(youtube.discover(
             "allow000001", "UCskip", "Video ban ngày",
-            "2026-12-02T05:00:00+00:00"))
+            received_at="2026-12-02T05:00:00+00:00"))
         with self.db.connect() as connection:
             jobs = connection.execute(
                 "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
         self.assertEqual(1, jobs)
 
-    def test_websub_publish_time_applies_skip_to_early_notification_ingest(self):
+    def test_websub_publish_time_does_not_change_received_time_skip(self):
         with self.db.connect() as connection:
             connection.execute("INSERT INTO channels(channel_id) VALUES ('UCskip2')")
             account_id = connection.execute(
@@ -1945,7 +2850,9 @@ class PipelineDatabaseTests(unittest.TestCase):
                    VALUES (?,?,?,?)""",
                 (route_id, "UCskip2", "https://youtube.com/@skip2", "22:00-06:00"))
         youtube = YouTubeService(self.db, self.settings)
-        self.assertTrue(youtube.discover("night000001", "UCskip2", "Night"))
+        self.assertTrue(youtube.discover(
+            "night000001", "UCskip2", "Night",
+            received_at="2026-12-02T05:00:00+00:00"))
         self.assertFalse(youtube.discover(
             "night000001", "UCskip2", "Night", "2026-12-02T15:30:00+00:00"))
         with self.db.connect() as connection:
@@ -1954,8 +2861,86 @@ class PipelineDatabaseTests(unittest.TestCase):
             ).fetchone()
             job = connection.execute(
                 "SELECT status FROM jobs WHERE kind='download'").fetchone()
+        self.assertEqual("discovered", media["status"])
+        self.assertEqual("queued", job["status"])
+
+    def test_discovery_assigns_account_and_defers_prewarm_until_download(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCearly')")
+            first = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Early A')").lastrowid
+            first_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('A',?)",
+                (first,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (first_route, "UCearly", "https://youtube.com/@early"))
+            second = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Early B')").lastrowid
+            second_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('B',?)",
+                (second,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                "VALUES (?,?,?)",
+                (second_route, "UCearly", "https://youtube.com/@early"))
+        bells, warmed = [], []
+        original_notify = DownloadHandler._notify_download_started
+        original_prewarm = UploadHandler.prewarm_for_account
+        try:
+            DownloadHandler._notify_download_started = (
+                lambda self, job_id, channel_id, title, account_id=None:
+                    bells.append(account_id))
+            UploadHandler.prewarm_for_account = classmethod(
+                lambda cls, database, settings, account:
+                    warmed.append(int(account["id"])))
+            self.assertTrue(YouTubeService(self.db, self.settings).discover(
+                "early0000001", "UCearly", "Early",
+                received_at="2026-12-02T20:00:00+00:00"))
+        finally:
+            DownloadHandler._notify_download_started = original_notify
+            UploadHandler.prewarm_for_account = original_prewarm
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT upload_account_id FROM media_items "
+                "WHERE youtube_video_id='early0000001'").fetchone()
+            downloads = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
+        self.assertEqual(second, media["upload_account_id"])
+        self.assertEqual(1, downloads)
+        self.assertEqual([second], bells)
+        self.assertEqual([], warmed)
+
+    def test_discovery_skips_video_rejected_by_every_video_type(self):
+        with self.db.connect() as connection:
+            connection.execute("INSERT INTO channels(channel_id) VALUES ('UCtypeskip')")
+            account_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Type')").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,video_type)
+                   VALUES (?,?,?,'short')""",
+                (route_id, "UCtypeskip", "https://youtube.com/@typeskip"))
+        with mock.patch.object(
+                DownloadHandler, "fetch_metadata",
+                return_value=(600.0, (1920, 1080))):
+            self.assertTrue(YouTubeService(self.db, self.settings).discover(
+                "typeskip0001", "UCtypeskip", "Long video",
+                received_at="2026-12-02T05:00:00+00:00"))
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT status,error_message FROM media_items "
+                "WHERE youtube_video_id='typeskip0001'").fetchone()
+            downloads = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE kind='download'").fetchone()[0]
         self.assertEqual("skipped", media["status"])
-        self.assertEqual("cancelled", job["status"])
+        self.assertIn("chỉ tải video short", media["error_message"])
+        self.assertEqual(0, downloads)
 
     def test_short_video_skips_caption_overlay(self):
         source = Path(self.temp.name) / "short_source.mp4"
@@ -2492,8 +3477,8 @@ class PipelineDatabaseTests(unittest.TestCase):
                 calls.append(path)
                 if path == "/profiles/start/profile-3" and calls.count(path) == 1:
                     return {"success": False, "message": "ProfileInUse"}
-                if path == "/profiles/stop/profile-3":
-                    return {"success": False, "message": "OK"}
+                if path == "/profiles/close/profile-3":
+                    return {"success": True, "message": "OK"}
                 if path == "/profiles/start/profile-3":
                     return {"success": True, "data": {"remote_debugging_port": 40003}}
                 raise AssertionError(path)
@@ -2505,7 +3490,7 @@ class PipelineDatabaseTests(unittest.TestCase):
             client._wait_for_cdp_endpoint = original_wait
             GpmLoginClient.find_running_profile_cdp = original_find
         self.assertEqual(
-            ["/profiles/start/profile-3", "/profiles/stop/profile-3", "/profiles/start/profile-3"],
+            ["/profiles/start/profile-3", "/profiles/close/profile-3", "/profiles/start/profile-3"],
             calls,
         )
 
@@ -2526,8 +3511,8 @@ class PipelineDatabaseTests(unittest.TestCase):
                 calls.append(path)
                 if path == "/profiles/start/profile-4" and calls.count(path) == 1:
                     return {"success": True, "data": {"remote_debugging_port": 57067}}
-                if path == "/profiles/stop/profile-4":
-                    return {"success": False, "message": "OK"}
+                if path == "/profiles/close/profile-4":
+                    return {"success": True, "message": "OK"}
                 if path == "/profiles/start/profile-4":
                     return {"success": True, "data": {"remote_debugging_port": 57068}}
                 raise AssertionError(path)
@@ -2545,11 +3530,36 @@ class PipelineDatabaseTests(unittest.TestCase):
             client._get_json = original_get_json
             client._wait_for_cdp_endpoint = original_wait
         self.assertEqual(
-            ["/profiles/start/profile-4", "/profiles/stop/profile-4", "/profiles/start/profile-4"],
+            ["/profiles/start/profile-4", "/profiles/close/profile-4", "/profiles/start/profile-4"],
             calls,
         )
         self.assertEqual(["http://127.0.0.1:57067", "http://127.0.0.1:57068"], wait_calls)
         self.assertTrue(any("CDP http://127.0.0.1:57067 chưa sẵn sàng" in item for item in events))
+
+    def test_gpm_stop_closes_browser_and_falls_back_to_stop(self):
+        client = GpmLoginClient(DEFAULT_GPM_API_URL)
+        calls = []
+
+        def fake_get_json(path):
+            calls.append(path)
+            if path.startswith("/profiles/close/"):
+                raise ManualAction("HTTP 404")
+            return {"success": True, "message": "OK"}
+
+        client._get_json = fake_get_json
+        client.stop_profile("profile-5")
+        self.assertEqual(
+            ["/profiles/close/profile-5", "/profiles/stop/profile-5"], calls)
+
+        calls.clear()
+
+        def close_ok(path):
+            calls.append(path)
+            return {"success": True, "message": "OK"}
+
+        client._get_json = close_ok
+        client.stop_profile("profile-6")
+        self.assertEqual(["/profiles/close/profile-6"], calls)
 
     def test_gpm_default_api_url_matches_current_local_api_docs(self):
         self.assertEqual("http://127.0.0.1:9495/api/v1", DEFAULT_GPM_API_URL)
@@ -2620,6 +3630,95 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertTrue(any("TikTok manual upload: bắt đầu file" in item for item in events))
         self.assertTrue(any("TikTok: fake upload ok" in item for item in events))
         self.assertTrue(any("TikTok manual upload: hoàn tất" in item for item in events))
+
+    def test_manual_tiktok_upload_dry_run_skips_post_and_closes_profile(self):
+        video = Path(self.temp.name) / "dry.mp4"
+        video.write_bytes(b"demo")
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(name,mode,gpm_profile_id)
+                   VALUES ('TikTok Dry','gpm','profile-dry')""").lastrowid
+        calls, stops = [], []
+        original_start = UploadHandler._start_gpm_profile
+        original_upload = UploadHandler._playwright_upload
+        original_stop = GpmLoginClient.stop_profile
+        UploadHandler._mark_profile_open("profile-dry")
+        try:
+            UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
+            UploadHandler._playwright_upload = staticmethod(
+                lambda path, caption, cdp_url, log=None, **kwargs:
+                    calls.append((caption, kwargs)))
+            GpmLoginClient.stop_profile = lambda client, profile_id: stops.append(profile_id)
+            UploadHandler(self.db, self.settings).manual_upload_file(
+                video,
+                "",
+                "gpm",
+                gpm_profile_id="profile-dry",
+                account_id=account_id,
+                publish=False,
+                title="Demo title",
+                hashtags="viral, #review",
+            )
+        finally:
+            UploadHandler._start_gpm_profile = original_start
+            UploadHandler._playwright_upload = original_upload
+            GpmLoginClient.stop_profile = original_stop
+            UploadHandler._mark_profile_closed("profile-dry")
+        self.assertEqual("Demo title\n#viral #review", calls[0][0])
+        self.assertFalse(calls[0][1]["publish"])
+        self.assertEqual(["profile-dry"], stops)
+        with self.db.connect() as connection:
+            account = connection.execute(
+                "SELECT posts_today FROM tiktok_accounts WHERE id=?",
+                (account_id,)).fetchone()
+        self.assertEqual(0, account["posts_today"])
+
+    def test_manual_caption_moves_title_hashtags_to_last_line(self):
+        self.assertEqual(
+            "Demo title\n#POV #viral",
+            UploadHandler._manual_caption("Demo #POV title", "viral"))
+
+    def test_manual_upload_timeout_is_written_to_logs(self):
+        video = Path(self.temp.name) / "timeout.mp4"
+        video.write_bytes(b"demo")
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(name,mode,gpm_profile_id)
+                   VALUES ('TikTok Timeout','gpm','profile-timeout')""").lastrowid
+        original_start = UploadHandler._start_gpm_profile
+        original_upload = UploadHandler._playwright_upload
+        original_stop = GpmLoginClient.stop_profile
+        UploadHandler._mark_profile_open("profile-timeout")
+
+        def fail_upload(*_args, **_kwargs):
+            raise RuntimeError(
+                "TikTok: hết 150s chờ video xử lý xong và nút Post sẵn sàng")
+
+        try:
+            UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
+            UploadHandler._playwright_upload = staticmethod(fail_upload)
+            GpmLoginClient.stop_profile = lambda client, profile_id: None
+            with self.assertRaisesRegex(RuntimeError, "150s"):
+                UploadHandler(self.db, self.settings).manual_upload_file(
+                    video,
+                    "",
+                    "gpm",
+                    gpm_profile_id="profile-timeout",
+                    account_id=account_id,
+                    publish=False,
+                )
+        finally:
+            UploadHandler._start_gpm_profile = original_start
+            UploadHandler._playwright_upload = original_upload
+            GpmLoginClient.stop_profile = original_stop
+            UploadHandler._mark_profile_closed("profile-timeout")
+        with self.db.connect() as connection:
+            row = connection.execute(
+                """SELECT level,message FROM job_events
+                   WHERE level='ERROR' ORDER BY id DESC LIMIT 1""").fetchone()
+        self.assertEqual("ERROR", row["level"])
+        self.assertIn("TikTok manual upload lỗi", row["message"])
+        self.assertIn("150s", row["message"])
 
     def _insert_upload_task(self, daily_limit=3, posts_today=0, counter_date=None):
         with self.db.connect() as connection:
@@ -2705,6 +3804,339 @@ class PipelineDatabaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ManualAction, "Cho phép đăng TikTok"):
             UploadHandler(self.db, self.settings).run(
                 {"payload": f'{{"task_id": {task_id}}}'})
+
+    def test_download_prewarms_and_rings_bell_for_assigned_account(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            connection.execute(
+                "INSERT INTO channels(channel_id,title) VALUES ('UCprewarm','Prewarm')")
+            first = connection.execute(
+                """INSERT INTO tiktok_accounts(name,mode,gpm_profile_id,publish_enabled)
+                   VALUES ('Prewarm A','gpm','profile-pre-a',1)""").lastrowid
+            first_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('A',?)",
+                (first,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(
+                     route_id,channel_id,source_url,skip_hours)
+                   VALUES (?,?,?,'00:00-06:00')""",
+                (first_route, "UCprewarm", "https://youtube.com/@prewarm"))
+            second = connection.execute(
+                """INSERT INTO tiktok_accounts(name,mode,gpm_profile_id,publish_enabled)
+                   VALUES ('Prewarm B','gpm','profile-pre-b',1)""").lastrowid
+            second_route = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('B',?)",
+                (second,)).lastrowid
+            connection.execute(
+                "INSERT INTO channel_route_sources(route_id,channel_id,source_url) "
+                "VALUES (?,?,?)",
+                (second_route, "UCprewarm", "https://youtube.com/@prewarm"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,published_at,
+                     created_at)
+                   VALUES ('prewarm0001','UCprewarm','Prewarm demo',
+                           'https://www.youtube.com/watch?v=prewarm0001',
+                           '2026-12-02T20:00:00+00:00',
+                           '2026-12-02T20:00:00+00:00')"""
+            ).lastrowid
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        video = Path(self.temp.name) / "prewarm.mp4"
+        video.write_bytes(b"video")
+        calls, bells = [], []
+        original_worker = UploadHandler._prewarm_profile_worker
+        original_notify = DownloadHandler._notify_download_started
+        try:
+            UploadHandler._prewarm_profile_worker = classmethod(
+                lambda cls, database, settings, account_id, account_name,
+                       profile_id, expected_region="":
+                    calls.append((account_id, profile_id)))
+            DownloadHandler._notify_download_started = (
+                lambda self, job_id, channel_id, title, account_id=None:
+                    bells.append(account_id))
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"id": 1, "media_item_id": media_id}, media, {}, video, "both")
+            for _ in range(100):
+                if calls:
+                    break
+                time.sleep(0.01)
+        finally:
+            UploadHandler._prewarm_profile_worker = original_worker
+            DownloadHandler._notify_download_started = original_notify
+            UploadHandler._mark_profile_closed("profile-pre-a")
+            UploadHandler._mark_profile_closed("profile-pre-b")
+        self.assertEqual([(second, "profile-pre-b")], calls)
+        self.assertEqual([second], bells)
+
+    def test_download_skips_prewarm_when_account_cannot_publish(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            connection.execute(
+                "INSERT INTO channels(channel_id,title) VALUES ('UCnopub','No publish')")
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(name,mode,gpm_profile_id,publish_enabled)
+                   VALUES ('No publish','gpm','profile-off',0)""").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(route_id,channel_id,source_url)
+                   VALUES (?,?,?)""",
+                (route_id, "UCnopub", "https://youtube.com/@nopub"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url)
+                   VALUES ('nopub000001','UCnopub','No publish demo',
+                           'https://www.youtube.com/watch?v=nopub000001')"""
+            ).lastrowid
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        video = Path(self.temp.name) / "nopub.mp4"
+        video.write_bytes(b"video")
+        calls = []
+        original_worker = UploadHandler._prewarm_profile_worker
+        original_notify = DownloadHandler._notify_download_started
+        try:
+            UploadHandler._prewarm_profile_worker = classmethod(
+                lambda cls, database, settings, account_id, account_name,
+                       profile_id, expected_region="":
+                    calls.append(profile_id))
+            DownloadHandler._notify_download_started = (
+                lambda self, job_id, channel_id, title, account_id=None: None)
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"id": 1, "media_item_id": media_id}, media, {}, video, "both")
+            time.sleep(0.05)
+        finally:
+            UploadHandler._prewarm_profile_worker = original_worker
+            DownloadHandler._notify_download_started = original_notify
+        self.assertEqual([], calls)
+        self.assertNotIn("profile-off", UploadHandler._open_profile_ids)
+
+    def test_download_prewarms_preassigned_account(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            connection.execute(
+                "INSERT INTO channels(channel_id,title) VALUES ('UCassigned','Assigned')")
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,mode,gpm_profile_id,publish_enabled,region)
+                   VALUES ('Assigned','gpm','profile-assigned',1,'US')""").lastrowid
+            route_id = connection.execute(
+                "INSERT INTO channel_routes(name,account_id) VALUES ('R',?)",
+                (account_id,)).lastrowid
+            connection.execute(
+                """INSERT INTO channel_route_sources(route_id,channel_id,source_url)
+                   VALUES (?,?,?)""",
+                (route_id, "UCassigned", "https://youtube.com/@assigned"))
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,upload_account_id)
+                   VALUES ('assigned0001','UCassigned','Assigned demo',
+                           'https://www.youtube.com/watch?v=assigned0001',?)""",
+                (account_id,)).lastrowid
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        video = Path(self.temp.name) / "assigned.mp4"
+        video.write_bytes(b"video")
+        calls = []
+        original_worker = UploadHandler._prewarm_profile_worker
+        try:
+            UploadHandler._prewarm_profile_worker = classmethod(
+                lambda cls, database, settings, account_id, account_name,
+                       profile_id, expected_region="":
+                    calls.append((account_id, profile_id, expected_region)))
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"id": 1, "media_item_id": media_id}, media, {}, video, "both")
+            for _ in range(100):
+                if calls:
+                    break
+                time.sleep(0.01)
+        finally:
+            UploadHandler._prewarm_profile_worker = original_worker
+            UploadHandler._mark_profile_closed("profile-assigned")
+        self.assertEqual([(account_id, "profile-assigned", "US")], calls)
+
+    def test_download_skips_prewarm_when_account_is_inactive(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,active,mode,gpm_profile_id,publish_enabled)
+                   VALUES ('Paused','0','gpm','profile-paused',1)""").lastrowid
+            media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url)
+                   VALUES ('pausedprew01','UClink','Paused prewarm',
+                           'https://www.youtube.com/watch?v=pausedprew01')"""
+            ).lastrowid
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+        video = Path(self.temp.name) / "paused.mp4"
+        video.write_bytes(b"video")
+        calls = []
+        original_worker = UploadHandler._prewarm_profile_worker
+        try:
+            UploadHandler._prewarm_profile_worker = classmethod(
+                lambda cls, database, settings, account_id, account_name,
+                       profile_id, expected_region="":
+                    calls.append(profile_id))
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"media_item_id": media_id}, media,
+                {"test_account_id": account_id}, video, "both")
+            time.sleep(0.05)
+        finally:
+            UploadHandler._prewarm_profile_worker = original_worker
+        self.assertEqual([], calls)
+        self.assertNotIn("profile-paused", UploadHandler._open_profile_ids)
+
+    def test_link_download_prewarms_account_unless_is_test(self):
+        self.settings.tiktok_publish_enabled = True
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,mode,gpm_profile_id,publish_enabled,region)
+                   VALUES ('Link prewarm','gpm','profile-link',1,'US')""").lastrowid
+            link_media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url)
+                   VALUES ('linkpre0001','UClink','Link prewarm',
+                           'https://www.youtube.com/watch?v=linkpre0001')"""
+            ).lastrowid
+            link_media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (link_media_id,)).fetchone()
+            test_media_id = connection.execute(
+                """INSERT INTO media_items(
+                     youtube_video_id,channel_id,title,source_url)
+                   VALUES ('linktest0001','UClink','Link test',
+                           'https://www.youtube.com/watch?v=linktest0001')"""
+            ).lastrowid
+            test_media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (test_media_id,)).fetchone()
+        video = Path(self.temp.name) / "link.mp4"
+        video.write_bytes(b"video")
+        calls = []
+        original_worker = UploadHandler._prewarm_profile_worker
+        try:
+            UploadHandler._prewarm_profile_worker = classmethod(
+                lambda cls, database, settings, account_id, account_name,
+                       profile_id, expected_region="":
+                    calls.append((account_id, profile_id)))
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"media_item_id": link_media_id}, link_media,
+                {"test_account_id": account_id}, video, "both")
+            DownloadHandler(self.db, self.settings)._finish_download(
+                {"media_item_id": test_media_id}, test_media,
+                {"test_account_id": account_id, "is_test": 1}, video, "both")
+            for _ in range(100):
+                if calls:
+                    break
+                time.sleep(0.01)
+            time.sleep(0.05)
+        finally:
+            UploadHandler._prewarm_profile_worker = original_worker
+            UploadHandler._mark_profile_closed("profile-link")
+        self.assertEqual([(account_id, "profile-link")], calls)
+
+    def test_prewarm_worker_checks_region_and_preloads_studio(self):
+        calls = []
+        original_start = GpmLoginClient.start_profile
+        original_preload = UploadHandler._preload_tiktok_studio
+        original_stop = UploadHandler._stop_profile_if_idle
+        original_pending = UploadHandler._account_has_pending_uploads
+        try:
+            GpmLoginClient.start_profile = (
+                lambda client, profile_id: "http://127.0.0.1:45678")
+            UploadHandler._preload_tiktok_studio = staticmethod(
+                lambda cdp_url, expected_region="", emit=None:
+                    calls.append((cdp_url, expected_region)))
+            UploadHandler._stop_profile_if_idle = classmethod(
+                lambda *args, **kwargs: None)
+            UploadHandler._account_has_pending_uploads = staticmethod(
+                lambda *args, **kwargs: True)
+            UploadHandler._prewarm_profile_worker(
+                self.db, self.settings, 7, "Acc", "profile-load", "US")
+        finally:
+            GpmLoginClient.start_profile = original_start
+            UploadHandler._preload_tiktok_studio = original_preload
+            UploadHandler._stop_profile_if_idle = original_stop
+            UploadHandler._account_has_pending_uploads = original_pending
+            UploadHandler._mark_profile_closed("profile-load")
+        self.assertEqual(
+            [("http://127.0.0.1:45678", "US")], calls)
+
+    def test_upload_closes_idle_profile_after_posting(self):
+        self.settings.tiktok_publish_enabled = True
+        task_id, account_id = self._insert_upload_task()
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE tiktok_accounts SET gpm_profile_id='profile-close' WHERE id=?",
+                (account_id,))
+        UploadHandler._mark_profile_open("profile-close")
+        stops = []
+        original_start = UploadHandler._start_gpm_profile
+        original_upload = UploadHandler._playwright_upload
+        original_stop = GpmLoginClient.stop_profile
+        try:
+            UploadHandler._start_gpm_profile = lambda handler, profile_id, account_id, job_id=None: "http://127.0.0.1:45678"
+            UploadHandler._playwright_upload = staticmethod(lambda *args, **kwargs: None)
+            GpmLoginClient.stop_profile = lambda client, profile_id: stops.append(profile_id)
+            UploadHandler(self.db, self.settings).run(
+                {"payload": f'{{"task_id": {task_id}}}'})
+        finally:
+            UploadHandler._start_gpm_profile = original_start
+            UploadHandler._playwright_upload = original_upload
+            GpmLoginClient.stop_profile = original_stop
+            UploadHandler._mark_profile_closed("profile-close")
+        self.assertEqual(["profile-close"], stops)
+        self.assertNotIn("profile-close", UploadHandler._open_profile_ids)
+
+    def test_pending_upload_job_keeps_profile_open(self):
+        task_id, account_id = self._insert_upload_task()
+        self.assertFalse(
+            UploadHandler._account_has_pending_uploads(self.db, account_id))
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Next')").lastrowid
+            artifact_id = connection.execute(
+                "INSERT INTO artifacts(media_item_id,kind,path) VALUES (?,'rendered','next.mp4')",
+                (media_id,)).lastrowid
+            next_task = connection.execute(
+                """INSERT INTO upload_tasks(media_item_id,artifact_id,account_id,caption)
+                   VALUES (?,?,?,'Next')""",
+                (media_id, artifact_id, account_id)).lastrowid
+        self.db.enqueue(
+            "upload", media_id, f"upload:{next_task}",
+            json.dumps({"task_id": next_task}))
+        self.assertTrue(
+            UploadHandler._account_has_pending_uploads(self.db, account_id))
+
+    def test_failed_job_closes_prewarmed_profile(self):
+        task_id, account_id = self._insert_upload_task()
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE tiktok_accounts SET gpm_profile_id='profile-fail' WHERE id=?",
+                (account_id,))
+            media_id = connection.execute(
+                "SELECT media_item_id FROM upload_tasks WHERE id=?",
+                (task_id,)).fetchone()["media_item_id"]
+        self.db.enqueue(
+            "upload", media_id, f"upload:{task_id}",
+            json.dumps({"task_id": task_id}))
+        job = self.db.claim("worker", ("upload",))
+        UploadHandler._mark_profile_open("profile-fail")
+        stops = []
+        original_stop = GpmLoginClient.stop_profile
+        try:
+            GpmLoginClient.stop_profile = lambda client, profile_id: stops.append(profile_id)
+            self.db.fail(job["id"], "boom")
+            UploadHandler.close_idle_profile_for_job(
+                self.db, self.settings, job)
+        finally:
+            GpmLoginClient.stop_profile = original_stop
+            UploadHandler._mark_profile_closed("profile-fail")
+        self.assertEqual(["profile-fail"], stops)
+        self.assertNotIn("profile-fail", UploadHandler._open_profile_ids)
 
     def test_tiktok_secondary_post_confirmation_is_accepted(self):
         original_click = UploadHandler._human_click
@@ -2900,7 +4332,7 @@ class PipelineDatabaseTests(unittest.TestCase):
         UploadHandler._wait_for_tiktok_publish_result(
             FakePage(), object(), "Demo title (1)\n#tag", None, timeout=1_000)
 
-    def test_tiktok_publish_result_without_signal_becomes_manual_action(self):
+    def test_tiktok_publish_result_without_signal_counts_as_posted(self):
         class Missing:
             @property
             def first(self):
@@ -2918,9 +4350,11 @@ class PipelineDatabaseTests(unittest.TestCase):
             def wait_for_timeout(self, milliseconds):
                 pass
 
-        with self.assertRaisesRegex(ManualAction, "chưa xác nhận"):
-            UploadHandler._wait_for_tiktok_publish_result(
-                FakePage(), object(), "Demo title (1)\n#tag", None, timeout=300)
+        warnings = []
+        UploadHandler._wait_for_tiktok_publish_result(
+            FakePage(), object(), "Demo title (1)\n#tag", None, timeout=300,
+            warn=warnings.append)
+        self.assertTrue(any("coi như đã đăng" in text for text in warnings))
 
     def test_tiktok_publish_result_raises_on_crash(self):
         class Body:
@@ -2966,12 +4400,29 @@ class PipelineDatabaseTests(unittest.TestCase):
         try:
             UploadHandler._detect_exit_country = staticmethod(lambda context, log=None: "")
             with self.assertRaisesRegex(ManualAction, "không xác định được quốc gia"):
-                UploadHandler._check_tiktok_region(object(), "MX")
+                UploadHandler._check_tiktok_region(object(), "MX", delays=())
             UploadHandler._detect_exit_country = staticmethod(lambda context, log=None: "US")
             with self.assertRaisesRegex(ManualAction, "sai region"):
-                UploadHandler._check_tiktok_region(object(), "MX")
+                UploadHandler._check_tiktok_region(object(), "MX", delays=())
+            UploadHandler._check_tiktok_region(object(), "", delays=(0,))
+            UploadHandler._detect_exit_country = staticmethod(lambda context, log=None: "")
+            with self.assertRaisesRegex(ManualAction, "không xác định được quốc gia"):
+                UploadHandler._check_tiktok_region(object(), "", delays=())
         finally:
             UploadHandler._detect_exit_country = original
+
+    def test_region_verification_is_reused_for_open_profile(self):
+        UploadHandler._mark_profile_closed("profile-region-test")
+        self.assertFalse(
+            UploadHandler._region_verified_recently("profile-region-test", "MX"))
+        UploadHandler._mark_region_verified("profile-region-test", "MX")
+        self.assertTrue(
+            UploadHandler._region_verified_recently("profile-region-test", "MX"))
+        self.assertFalse(
+            UploadHandler._region_verified_recently("profile-region-test", "US"))
+        UploadHandler._mark_profile_closed("profile-region-test")
+        self.assertFalse(
+            UploadHandler._region_verified_recently("profile-region-test", "MX"))
 
     def test_recent_post_matches_caption_for_duplicate_guard(self):
         class Item:
@@ -3048,6 +4499,37 @@ class PipelineDatabaseTests(unittest.TestCase):
             UploadHandler._playwright_upload = original_upload
         self.assertEqual("mx", calls[0]["expected_region"])
         self.assertTrue(calls[0]["check_existing"])
+
+    def test_tiktok_set_file_uses_cdp_set_file_input_files(self):
+        calls = []
+
+        class FakeSession:
+            def send(self, method, params):
+                calls.append((method, params))
+                if method == "Runtime.evaluate":
+                    return {"result": {"objectId": "obj-1"}}
+                if method == "DOM.describeNode":
+                    return {"node": {"backendNodeId": 42}}
+                return {}
+
+            def detach(self):
+                calls.append(("detach", None))
+
+        class FakeContext:
+            def new_cdp_session(self, page):
+                return FakeSession()
+
+        class FakePage:
+            context = FakeContext()
+
+        self.assertTrue(
+            UploadHandler._set_tiktok_file_via_cdp(
+                FakePage(), Path("demo.mp4")))
+        self.assertIn(
+            ("DOM.setFileInputFiles",
+             {"files": ["demo.mp4"], "backendNodeId": 42}),
+            calls)
+        self.assertIn(("detach", None), calls)
 
     def test_tiktok_upload_can_use_select_video_button_filechooser(self):
         original = UploadHandler._find_tiktok_file_input
@@ -3284,41 +4766,117 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertTrue(context.pages[2].closed)
         self.assertIn("TikTok: đã dọn 2 tab upload cũ để tránh lỗi out of memory", logs)
 
-    def test_tiktok_profile_warmup_opens_blank_tab_and_waits(self):
+    def test_tiktok_oom_retry_closes_all_tiktok_tabs(self):
         class FakePage:
-            url = "about:blank"
-
-            def __init__(self):
-                self.waited = None
+            def __init__(self, url):
+                self.url = url
                 self.closed = False
 
-            def wait_for_timeout(self, milliseconds):
-                self.waited = milliseconds
+            def goto(self, url, **kwargs):
+                pass
 
             def close(self):
                 self.closed = True
 
+            def is_closed(self):
+                return self.closed
+
         class FakeContext:
             def __init__(self):
-                self.page = FakePage()
-
-            def new_page(self):
-                return self.page
+                self.pages = [
+                    FakePage("https://www.tiktok.com/@demo"),
+                    FakePage("https://www.tiktok.com/tiktokstudio/upload"),
+                    FakePage("https://www.google.com/"),
+                ]
 
         logs = []
         context = FakeContext()
-        UploadHandler._warm_up_tiktok_profile(context, log=logs.append)
-        self.assertEqual(UploadHandler.TIKTOK_PROFILE_WARMUP_MS, context.page.waited)
-        self.assertTrue(context.page.closed)
-        self.assertIn("TikTok: mở tab trống, chờ Chrome nạp extension Proton VPN", logs)
+        self.assertEqual(2, UploadHandler._close_all_tiktok_pages(
+            context, log=logs.append))
+        self.assertTrue(context.pages[0].closed)
+        self.assertTrue(context.pages[1].closed)
+        self.assertFalse(context.pages[2].closed)
+        self.assertIn("TikTok: đã đóng 2 tab TikTok để giải phóng bộ nhớ", logs)
 
-    def test_tiktok_caption_selects_first_hashtag_suggestion(self):
+    def test_force_close_profile_ignores_pending_uploads(self):
+        task_id, account_id = self._insert_upload_task()
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE tiktok_accounts SET gpm_profile_id='profile-force' WHERE id=?",
+                (account_id,))
+            media_id = connection.execute(
+                "SELECT media_item_id FROM upload_tasks WHERE id=?",
+                (task_id,)).fetchone()["media_item_id"]
+        self.db.enqueue(
+            "upload", media_id, f"upload:{task_id}",
+            json.dumps({"task_id": task_id}))
+        self.assertTrue(
+            UploadHandler._account_has_pending_uploads(self.db, account_id))
+        UploadHandler._mark_profile_open("profile-force")
+        stops = []
+        original_stop = GpmLoginClient.stop_profile
+        try:
+            GpmLoginClient.stop_profile = lambda client, profile_id: stops.append(profile_id)
+            UploadHandler._stop_profile_if_idle(
+                self.db, self.settings, "profile-force", account_id,
+                force=True)
+        finally:
+            GpmLoginClient.stop_profile = original_stop
+            UploadHandler._mark_profile_closed("profile-force")
+        self.assertEqual(["profile-force"], stops)
+
+    def test_tiktok_upload_page_waits_for_document_and_form(self):
+        class FakeLocator:
+            def __init__(self, page):
+                self.page = page
+
+            @property
+            def first(self):
+                return self
+
+            def wait_for(self, **kwargs):
+                if self.page.state != "complete":
+                    raise RuntimeError("not ready")
+                self.page.form_waited = True
+
+        class FakePage:
+            def __init__(self):
+                self.state = "loading"
+                self.form_waited = False
+
+            def evaluate(self, script):
+                self.state = "complete"
+                return self.state
+
+            def locator(self, selector):
+                return FakeLocator(self)
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        logs = []
+        page = FakePage()
+        UploadHandler._wait_for_tiktok_upload_page_ready(
+            page, timeout=5_000, log=logs.append)
+        self.assertTrue(page.form_waited)
+        self.assertTrue(any(
+            "đã thấy nút chọn video sẵn sàng" in item for item in logs))
+
+    def test_tiktok_caption_clicks_only_the_matching_hashtag_popup(self):
         original_click = UploadHandler._human_click
 
-        class FakeEditor:
+        class FakeKeyboard:
             def __init__(self):
-                self.typed = []
+                self.inserted = []
+
+            def insert_text(self, text):
+                self.inserted.append(text)
+
+        class FakeEditor:
+            def __init__(self, text):
+                self.text = text
                 self.pressed = []
+                self.typed = []
 
             def press(self, key):
                 self.pressed.append(key)
@@ -3326,80 +4884,135 @@ class PipelineDatabaseTests(unittest.TestCase):
             def type(self, text, delay=0):
                 self.typed.append(text)
 
-        class FakeOption:
-            @property
-            def first(self):
-                return self
+            def evaluate(self, script):
+                pass
 
-            def wait_for(self, **kwargs):
-                self.wait_kwargs = kwargs
+            def inner_text(self, timeout=None):
+                return self.text
 
-            def click(self):
-                self.clicked = True
+        class Option:
+            def __init__(self, text):
+                self.text = text
+
+            def inner_text(self, timeout=None):
+                return self.text
+
+        class Options:
+            def __init__(self):
+                self.items = [
+                    Option("#tiktok 12.3M"),
+                    Option("#tik 450K"),
+                    Option("#viral 9.1M"),
+                ]
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
 
         class FakePage:
             def __init__(self):
-                self.option = FakeOption()
-                self.selectors = []
+                self.keyboard = FakeKeyboard()
 
             def locator(self, selector):
-                self.selectors.append(selector)
-                return self.option
+                return Options()
 
         clicks = []
         try:
-            UploadHandler._human_click = staticmethod(lambda page, locator, timeout=10_000: clicks.append(locator))
+            UploadHandler._human_click = staticmethod(
+                lambda page, locator, timeout=10_000: clicks.append(locator.text))
             page = FakePage()
-            editor = FakeEditor()
-            logs = []
-            UploadHandler._fill_tiktok_caption(page, editor, "#tik #viral", log=logs.append)
-        finally:
-            UploadHandler._human_click = original_click
-        self.assertEqual(["Control+A", "Backspace"], editor.pressed)
-        self.assertEqual(["#tik", " ", "#viral"], editor.typed)
-        self.assertIn(".mention-list-popover", page.selectors[0])
-        self.assertEqual(2, len(clicks))
-        self.assertIn("TikTok: đã chọn hashtag #tik", logs)
-        self.assertIn("TikTok: đã chọn hashtag #viral", logs)
-
-    def test_tiktok_caption_types_title_before_hashtags(self):
-        original_click = UploadHandler._human_click
-
-        class FakeEditor:
-            def __init__(self):
-                self.typed = []
-                self.pressed = []
-
-            def press(self, key):
-                self.pressed.append(key)
-
-            def type(self, text, delay=0):
-                self.typed.append(text)
-
-        class FakeOption:
-            @property
-            def first(self):
-                return self
-
-            def wait_for(self, **kwargs):
-                pass
-
-        class FakePage:
-            def locator(self, selector):
-                return FakeOption()
-
-        try:
-            UploadHandler._human_click = staticmethod(lambda page, locator, timeout=10_000: None)
-            editor = FakeEditor()
+            editor = FakeEditor("Tiêu đề video\n#tik #viral")
             logs = []
             UploadHandler._fill_tiktok_caption(
-                FakePage(), editor, "Tiêu đề video\n#tik #viral", log=logs.append)
+                page, editor, "Tiêu đề video\n#tik #viral", log=logs.append)
         finally:
             UploadHandler._human_click = original_click
         self.assertEqual(["Control+A", "Backspace"], editor.pressed[:2])
         self.assertIn("Enter", editor.pressed)
-        self.assertEqual(["Tiêu đề video", "#tik", " ", "#viral"], editor.typed)
-        self.assertIn("TikTok: đã nhập nội dung caption", logs)
+        self.assertEqual(
+            ["Tiêu đề video", "#tik", " ", "#viral"], page.keyboard.inserted)
+        self.assertEqual([], editor.typed)
+        self.assertEqual(["#tik 450K", "#viral 9.1M"], clicks)
+        self.assertIn("TikTok: đã chọn hashtag #tik", logs)
+        self.assertIn("TikTok: đã chọn hashtag #viral", logs)
+        self.assertIn("TikTok: đã nhập caption và hashtag", logs)
+
+    def test_tiktok_content_page_waits_for_load_event(self):
+        class FakePage:
+            url = "https://www.tiktok.com/tiktokstudio/content"
+
+            def __init__(self):
+                self.calls = 0
+
+            def evaluate(self, script):
+                self.calls += 1
+                return "complete" if self.calls >= 3 else "loading"
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        page = FakePage()
+        UploadHandler._wait_for_tiktok_content_ready(page, timeout=5_000)
+        self.assertEqual(3, page.calls)
+
+        class StuckPage(FakePage):
+            def evaluate(self, script):
+                return "loading"
+
+        with self.assertRaisesRegex(RuntimeError, "chưa tải xong"):
+            UploadHandler._wait_for_tiktok_content_ready(
+                StuckPage(), timeout=1)
+
+    def test_tiktok_caption_mismatch_blocks_posting(self):
+        class FakeKeyboard:
+            def insert_text(self, text):
+                pass
+
+        class FakeEditor:
+            def press(self, key):
+                pass
+
+            def type(self, text, delay=0):
+                pass
+
+            def evaluate(self, script):
+                pass
+
+            def inner_text(self, timeout=None):
+                return "r cada MICROSEGUNDO? (2) ¿Y SI ganaras"
+
+        class EmptyOptions:
+            def count(self):
+                return 0
+
+        class FakePage:
+            keyboard = FakeKeyboard()
+
+            def locator(self, selector):
+                return EmptyOptions()
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        with self.assertRaisesRegex(RuntimeError, "không khớp"):
+            UploadHandler._fill_tiktok_caption(
+                FakePage(), FakeEditor(), "Tiêu đề video\n#tik #viral")
+
+    def test_tiktok_caption_verify_retries_until_editor_settles(self):
+        class Editor:
+            def __init__(self):
+                self.calls = 0
+
+            def inner_text(self, timeout=None):
+                self.calls += 1
+                return (
+                    "Tiêu đề video\n#tik #viral"
+                    if self.calls >= 2 else "Tiêu đề video")
+
+        UploadHandler._verify_tiktok_caption(
+            Editor(), "Tiêu đề video\n#tik #viral")
 
     def test_tiktok_upload_prefers_hidden_video_file_input(self):
         class FakeInput:
@@ -3440,7 +5053,9 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual("hidden.mp4", page.input.path)
         self.assertFalse(page.button_requested)
         self.assertIn("TikTok: đã tìm thấy input[type=file]", logs)
-        self.assertIn("TikTok: đã set file hidden.mp4", logs)
+        self.assertTrue(any(
+            item.startswith("TikTok: đã set file hidden.mp4")
+            for item in logs))
         self.assertIn("TikTok: file đã được gửi vào TikTok, tiếp tục chờ ô caption để nhập song song lúc video xử lý", logs)
 
     def test_tiktok_upload_reports_file_input_set_failure(self):

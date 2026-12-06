@@ -39,7 +39,7 @@ cd D:\mmo\mmo_app
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Trạng thái test lúc bàn giao: **168 tests OK** (2026-12-03).
+Trạng thái test lúc bàn giao: **179 tests OK** (2026-12-03).
 
 Dữ liệu runtime trên máy này:
 
@@ -63,10 +63,14 @@ Snapshot cấu hình đang dùng (có thể đã đổi sau này):
 
 ```text
 WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái nào trước dùng cái đó)
+  → YouTubeService.discover: lọc giờ/thứ, chọn tài khoản nhận video (đọc metadata
+    nếu kênh lọc dài/Short), kêu chuông, tạo job download
   → media_items + job download
-  → DownloadHandler: tải file, kêu chuông, enqueue process
-  → ProcessHandler: cắt/render, lưu artifacts, tạo upload_tasks
-  → UploadHandler: mở GPM profile, Playwright đăng TikTok
+  → DownloadHandler: tải file, chốt tài khoản đăng, enqueue process + mở trước
+    GPM profile và tải sẵn TikTok Studio
+  → ProcessHandler: cắt/render từng phần; phần nào xong tạo artifact +
+    upload_task + job upload cho phần đó ngay, không chờ các phần còn lại
+  → UploadHandler: dùng profile/tab đã mở sẵn, Playwright đăng TikTok
 ```
 
 - **Fast path thông báo Windows** (`youtube_notifications.py`): thread
@@ -82,23 +86,102 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
   YouTube; không có toast thì WebSub vẫn là nguồn chính.
 
 - **Upload TikTok** (`UploadHandler`):
-  - Sau khi kết nối CDP, mở một tab trống và chờ `TIKTOK_PROFILE_WARMUP_MS`
-    (10s) trước khi mở bất kỳ trang TikTok nào, để Chrome kịp nạp extension
-    Proton VPN của profile GPM; tab trống đóng lại ngay sau đó.
-  - Trước khi upload, đọc tối đa 10 post gần nhất ở `tiktokstudio/content`; nếu
+  - Prewarm chỉ chạy sau khi tải xong và `media_items.upload_account_id` đã
+    chốt (`DownloadHandler._finish_download`), không chạy ở discover. Thread
+    nền `UploadHandler.prewarm_for_account` mở GPM profile, chờ VPN/kiểm tra
+    exit IP rồi mở sẵn tab `tiktokstudio` (`_preload_tiktok_studio`) trong
+    lúc video được cắt/render. Mỗi profile chỉ mở trước một lần cho tới khi
+    đóng; lỗi prewarm ghi WARNING và đóng profile, job upload vẫn tự mở lại.
+  - Không mở tab trống. Khi mở profile (prewarm và upload), sau khi kết nối
+    CDP app chờ VPN theo bậc `10 → 20 → 30 → 30 → 30` giây
+    (`TIKTOK_VPN_WAIT_STEPS`); sau mỗi lần chờ đọc exit IP bằng tab
+    `ipwho.is`/`api.country.is`. Đọc được IP và khớp `region` tài khoản
+    (hoặc tài khoản không đặt region) thì mới mở trang. Hết 5 lần vẫn không
+    đọc được IP hoặc sai region thì ném `TikTokVpnNotReady`
+    (close_profile), job dừng `manual_action` và profile do app mở bị đóng
+    ngay (kể cả còn job chờ khác của tài khoản). Kết quả kiểm tra exit IP được
+    nhớ theo profile trong 300 giây (`TIKTOK_REGION_VERIFY_TTL_SECONDS`); các
+    phần tiếp theo của cùng phiên profile bỏ qua chờ VPN. Cache bị xóa khi mở
+    profile mới hoặc đóng profile.
+  - Prewarm mở sẵn `https://www.tiktok.com/tiktokstudio` và chờ
+    `document.readyState == "complete"` (tối đa 180 giây). Lúc upload, app
+    dùng lại chính tab đó, không `goto` lại trang nội dung, rồi bấm nút
+    upload `button[data-tt="Sidebar_UploadEntrance_WideButton"]` hoặc bản
+    icon-only `button[data-tt="Sidebar_UploadEntrance_Button"]` khi sidebar
+    thu gọn/màn hình nhỏ (fallback `data-e2e="upload-button"` và text
+    Cargar/Tải lên/Đăng tải/Upload) để TikTok chuyển sang trang upload.
+    Không goto thẳng URL upload.
+  - Sau khi bấm nút upload và trang upload tải xong (`document.readyState ==
+    "complete"`, timeout 180 giây), app chờ **nút chọn video** sẵn sàng
+    (`button[data-e2e="select_video_button"]` hoặc aria-label Select/
+    Seleccionar/Chọn video, kiểm tra visible + `aria-disabled`,
+    `data-disabled`, `data-loading`); thấy nút (hoặc input file) rồi mới bắt
+    đầu tìm input file. Hết 180 giây chưa xong thì lỗi có ghi bước và số giây.
+  - Trước khi upload, đọc tối đa 10 post gần nhất ở `tiktokstudio`; nếu
     caption khớp title + `(N)` thì coi như đã đăng, không upload lại. Caption
     fixed nhiều dòng chỉ có `(N)` ở cuối bị bỏ qua kiểm tra để tránh false
     positive; không đọc được danh sách thì vẫn upload và ghi cảnh báo.
-  - Nếu tài khoản có `region`, đọc exit IP qua `ipwho.is` rồi `api.country.is`,
-    lệch hoặc không xác định được thì `ManualAction` (fail-closed).
   - Dialog xác nhận đăng được nhận theo regex đa ngữ và fallback cấu trúc
     `div.TUXModal[role="dialog"]` + `button.TUXButton--primary`; handler chạy
-    trong vòng poll, có bấm lại nút Post một lần nếu cần.
-  - Chỉ `completed` khi URL rời `/upload` và có toast/modal thành công hoặc
-    caption xuất hiện trong danh sách post. Hết thời gian thì `ManualAction`,
-    không tự đăng lại; `about:blank`/page crash không bao giờ là thành công.
-  - Ô caption ưu tiên `.public-DraftEditor-content`; hashtag không thấy popup
-    gợi ý thì log đúng là "không thấy popup", không báo đã chọn.
+    trong vòng poll. Không bao giờ bấm Post lần hai trong cùng lượt.
+  - Chống đăng trùng: ngay trước khi bấm Post, `upload_tasks.status` được ghi
+    `posting` (UI hiển thị **Đã bấm đăng (chờ xác nhận)**). Quy tắc hiện tại:
+    **đã bấm Post = coi như đăng thành công**. Job chạy lại thấy `posting` thì
+    chốt luôn `completed` + `posted_at`, cập nhật `media_items=uploaded` và
+    counter, không upload lại. OOM/crash sau khi bấm Post cũng chốt thành công.
+    Khi pipeline Bắt đầu, `finish_posting_tasks()` chốt mọi task `posting` còn
+    sót từ lần chạy trước. Muốn đăng lại thật thì **Thu hồi đã đăng** trong
+    Hàng đợi (về `pending`) rồi Thử lại.
+  - App vẫn cố xác nhận sau Post (toast/modal, URL rời `/upload`, caption
+    trong danh sách post) nhưng hết thời gian chỉ ghi WARNING "coi như đã đăng
+    theo quy tắc đã bấm Post" và chốt `completed`, không còn `ManualAction`.
+  - Đăng thành công thì giữ tab `tiktokstudio` đang mở; phần/video tiếp
+    theo của cùng profile bấm nút upload ngay trên tab đó, không `goto` lại
+    trang nội dung. Bước kiểm tra đăng trùng cũng đọc danh sách post trên
+    chính tab đó (không mở tab phụ), kể cả lúc poll xác nhận sau Post khi URL đã
+    về content. Tab chỉ bị đóng khi upload lỗi/OOM, khi đăng xong mà URL không
+    phải content, hoặc khi profile bị đóng lúc hết phần chờ.
+  - Sau khi đăng xong task cuối của tài khoản (không còn job upload
+    queued/leased/retry_wait, không còn job tải/xử lý của kênh route về tài
+    khoản), app gọi GPM `GET /api/v3/profiles/close/{id}`. Build GPM 129+
+    trả success cho `/profiles/stop/{id}` nhưng **không đóng browser**; client
+    thử `close` trước, chỉ fallback `stop` khi build cũ không có route close. Mọi job tải/xử lý/đăng kết thúc ở
+    trạng thái lỗi, `manual_action`, bị Kill job hoặc video bị bỏ qua bởi bộ
+    lọc dài/Short/hướng cũng kiểm tra và đóng profile rỗi ngay. Bấm **Tạm
+    dừng** hoặc **Kill job** cũng đóng mọi profile do app đã mở (Kill job chạy
+    việc đóng ở thread nền để không chặn UI). Khi app dừng hẳn (pipeline đã
+    join xong) cũng đóng mọi profile do app mở. Chỉ đóng profile do app đã mở;
+    lỗi đóng chỉ ghi WARNING.
+  - Mọi bước upload ghi INFO/WARNING vào `job_events`; lỗi thoát khỏi upload
+    (kể cả timeout chờ video xong/nút Post, timeout chọn file, timeout CDP)
+    đều ghi ERROR với thông điệp nêu bước và số giây chờ, không chỉ hiện toast.
+    Riêng lần mở trang `tiktokstudio/upload` đầu tiên có thể chậm vì VPN, đặt
+    timeout load trang **180 giây** (`TIKTOK_PAGE_LOAD_TIMEOUT_MS`).
+  - Ô caption ưu tiên `.public-DraftEditor-content`. Phần chữ thường nhập bằng
+    `keyboard.insert_text` (một input event/đoạn, `Enter` giữa các dòng) để
+    không gõ từng ký tự. Mỗi hashtag nhập nguyên cụm trong một input event
+    (`#DineroInfinito`, ...), sau đó chỉ click option có text **khớp đúng
+    hashtag** (so casefold); không click option đầu tiên, không tự thay bằng
+    hashtag khác. Sau khi nhập, app
+    đọc lại `inner_text` và so với caption dự định; lệch thì đọc lại trong
+    1,5 giây (`TIKTOK_CAPTION_VERIFY_SECONDS`) vì Draft.js có thể trả text dở
+    dang; vẫn lệch thì ném lỗi, không bấm Post.
+  - Đặt file vào `input[type=file]` qua **CDP `DOM.setFileInputFiles`**
+    (`Runtime.evaluate` tìm input → `DOM.describeNode` lấy `backendNodeId`),
+    giống cách AutomationTool (Rust) làm; chỉ fallback Playwright
+    `set_input_files` nếu CDP lỗi. Lý do: Playwright hay timeout 30 giây trên
+    input ẩn của TikTok Studio dù đã resolve được phần tử.
+  - **Không thử lại trên trang TikTok**: mỗi upload chỉ chạy đúng một lượt
+    (OOM/crash không reload tab thử lần 2). Lỗi được log ERROR kèm bước lỗi,
+    đóng tab, job đó `failed` ngay (không `retry_wait`, bỏ qua
+    `failed_job_policy`).
+  - Khi một phần lỗi, `stop_video_uploads()` hủy **toàn bộ phần còn lại của
+    cùng video**: job upload của video đó (trừ job đang lỗi) thành `cancelled`,
+    mọi task `pending` của video thành `cancelled` (**Đã hủy đăng**), ghi
+    WARNING vào từng job. Hết video đó thì pipeline tiếp tục claim job upload
+    của video khác/kênh khác bình thường. Muốn đăng lại cả video phải bấm
+    **Thử lại đăng**. Log 2026-12-03: file 48.9MB chết ngay khi
+    `set_input_files`; nay app ghi lỗi rồi dừng, không mở lại tab.
 
 - **Download** (`DownloadHandler`): nếu có `bin/yt-dlp.exe` (bản updater tải)
   hoặc `tools/yt-dlp/yt-dlp.exe` thì chạy binary qua `run_tracked` (Kill job
@@ -136,25 +219,31 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 12`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 15`, migration tự chạy trong `Database.migrate()`.
 
 Các cột quan trọng:
 
 - `tiktok_accounts`:
   - cấu hình xử lý: `speed`, `zoom_width_percent`, `zoom_height_percent`,
     `trim_start_seconds`, `trim_end_seconds`, `split_enabled`, `overlay_enabled`,
-    `background_path`, `output_dir`, `notification_sound`
+    `background_path`, `output_dir`, `notification_sound`, `bell_enabled`
+    (mặc định 1; tắt thì tài khoản không kêu chuông khi nhận video mới)
   - caption: `caption_mode` (`''` = theo global, `fixed`, `ai`), `caption_text`
-    (legacy), `hashtags`
+    (legacy), `hashtags`, `caption_hashtags_only` (1 = chỉ nhập hashtag lên mô
+    tả TikTok, bỏ title/part; nguồn AI lấy hashtag AI sinh, còn lại lấy
+    `hashtags`)
   - đăng bài: `publish_enabled`, `daily_limit`, `posts_today`, `counter_date`,
     `active`, `gpm_profile_id`, `region` (ISO-2, `''` = bỏ qua guard region)
   - AI riêng: `ai_api_url`, `ai_api_key`, `ai_model`, `ai_system_prompt` (legacy,
     fallback khi Settings trống)
 - `media_items`: `caption` lưu caption gốc sinh ra ở bước process (AI/fixed,
   kể cả tài khoản đang tắt nên không có `upload_tasks`).
-- `upload_tasks`: `is_test`, `status` (có `test_ready`), `caption`,
+  `upload_account_id` là tài khoản thắng video khi một kênh có nhiều tài khoản
+  cùng theo dõi (NULL = row cũ, fallback tài khoản route đầu tiên).
+- `upload_tasks`: `is_test`, `status` (`pending`, `test_ready`, `posting`,
+  `completed`, `cancelled`), `caption`,
   `scheduled_at`, `posted_at`, `created_at` (UTC; row cũ NULL thì UI fallback
-  `media_items.updated_at`).
+  `media_items.updated_at`). `posting` = đã bấm Post lần đầu, chưa xác nhận.
 - Trang **Hàng đợi & lịch đăng** hiển thị cả video đã render nhưng chưa có
   `upload_tasks` (tài khoản route đang tắt) với trạng thái **Chưa xếp lịch**,
   nên video nhận từ WebSub vẫn thấy trong queue; cột **Tạo lúc** theo UTC+7,
@@ -168,23 +257,59 @@ Các cột quan trọng:
   task test bị bỏ qua. Job upload đã xếp lịch mà task đã completed sẽ tự bỏ
   qua, không đăng lại.
 - **Thu hồi đã đăng**: chọn dòng đang Đã đăng rồi bấm nút → task có job upload
-  trở về `pending` và xóa `posted_at`; task do Đánh dấu tạo ra (không có job
-  `upload:{id}`) bị xóa để dòng trở lại **Chưa xếp lịch**. `media_items` về
-  `processed` nếu không còn task completed nào khác của video đó.
+  trở về `pending` và xóa `posted_at`; job `upload:{id}` giữ nguyên, chỉ được
+  xếp lại khi người dùng bấm **Thử lại đăng**. Task do Đánh dấu tạo ra (không
+  có job `upload:{id}`) bị xóa để dòng trở lại **Chưa xếp lịch**.
+  `media_items` về `processed` nếu không còn task completed nào khác của video đó.
+- **Thử lại đăng**: nút ở Hàng đợi, áp cho dòng `pending` hoặc `cancelled` →
+  task về `pending` và job upload được `queued` lại (tạo mới nếu thiếu). Dòng
+  đang `leased` (đang đăng dở) hoặc `posting` bị bỏ qua để tránh đăng trùng.
+- **Hủy đăng**: nút ở Hàng đợi, áp cho dòng `pending` → task `cancelled`, job
+  upload `cancelled`. Task `cancelled` không được tự xếp lại; nếu job đang chạy
+  dở, bước bấm Post kiểm tra lại status và dừng trước khi đăng.
+- **Không tự chạy job chưa xong khi Bắt đầu**: `hold_unfinished_jobs()` đổi
+  mọi job `download`/`process`/`upload` còn `queued`/`leased`/`retry_wait` ở
+  thời điểm bấm Bắt đầu — bất kể xếp từ phiên nào, kể cả **Dùng link** trước
+  đó — sang `manual_action`; job hiện ở mục **Cần bạn xử lý** (Tổng quan) với
+  nút **Thử lại** / **Bỏ qua**. Job upload kèm nhắc **Thử lại đăng** trong
+  Hàng đợi; task vẫn `pending` và không tự đăng. Job tạo ra sau khi pipeline
+  đang chạy vẫn chạy tự động như cũ; job `completed`/`failed`/`cancelled` giữ
+  nguyên. Video mới xử lý xong trong phiên đang chạy vẫn tạo job và đăng tự
+  động như bình thường.
 - `channel_route_sources`, `channel_routes`: route kênh YouTube → tài khoản.
+  Một kênh YouTube có thể được nhiều tài khoản cùng theo dõi: mỗi tài khoản
+  một dòng `channel_route_sources` (khóa chính `(route_id, channel_id)`),
+  không còn ràng buộc `UNIQUE(channel_id)`. Trang **Kênh theo dõi** hiển thị
+  mỗi kênh một dòng cho mỗi tài khoản; **Sửa**/**Xóa** chỉ tác động dòng của
+  tài khoản đó, xóa dòng cuối cùng mới xóa kênh khỏi `channels`.
   `channel_route_sources.video_type` = `all` / `long` / `short` (lọc video tải
   về theo kênh). `follow_account = 1` (mặc định): kênh dùng tốc độ, zoom và
   bỏ đầu/cuối của tài khoản TikTok; `= 0`: dùng `speed`,
   `zoom_width_percent`, `zoom_height_percent`, `trim_start_seconds`,
   `trim_end_seconds` riêng của kênh. `skip_hours` là danh sách khung giờ
-  (UTC+7) dạng `HH:MM-HH:MM`, cách nhau bằng dấu phẩy; video có giờ đăng
-  rơi vào khung bị bỏ qua vĩnh viễn, hỗ trợ khung qua nửa đêm
-  (vd `22:00-06:00`). `post_weekdays` là danh sách thứ được nhận video,
-  lưu số `0-6` (`0`=Thứ 2 … `6`=Chủ nhật), cách nhau bằng dấu phẩy;
-  rỗng = nhận mọi ngày, video đăng ngoài các thứ đã chọn bị bỏ qua.
+  (UTC+7) dạng `HH:MM-HH:MM`, cách nhau bằng dấu phẩy; video **nhận được**
+  (WebSub/thông báo, tức `media_items.created_at`) lúc rơi vào khung bị bỏ qua
+  vĩnh viễn, hỗ trợ khung qua nửa đêm (vd `22:00-06:00`). `post_weekdays` là
+  danh sách thứ được nhận video, lưu số `0-6` (`0`=Thứ 2 … `6`=Chủ nhật),
+  cách nhau bằng dấu phẩy; rỗng = nhận mọi ngày, video nhận ngoài các thứ đã
+  chọn bị bỏ qua. Giờ/ngày lọc tính theo **lúc nhận video**, không dùng
+  `published_at` của YouTube (cột này vẫn lưu để hiển thị).
   Migration chuyển kênh có speed riêng cũ
   (> 0) sang `follow_account=0` và chép zoom/trim hiện tại của tài khoản để
   giữ nguyên hành vi.
+- Chia sẻ kênh cho nhiều tài khoản là độc quyền theo video: ngay ở
+  `YouTubeService.discover`, duyệt route theo `channel_routes.id` tăng dần,
+  tài khoản đầu tiên qua cả `skip_hours`, `post_weekdays` và `video_type` được
+  ghi vào `media_items.upload_account_id`; chuông dùng đúng tài khoản đó;
+  prewarm GPM chỉ chạy trong `_finish_download` sau khi tải xong. Kênh có lọc
+  `video_type` thì discover đọc metadata yt-dlp
+  (`--dump-single-json --skip-download`) để biết thời lượng; đọc lỗi thì để
+  `_finish_download` chốt bù và kêu chuông/prewarm sau khi tải. Video chỉ render
+  một lần theo cấu hình tài khoản thắng, caption/AI cũng theo tài khoản thắng,
+  và chỉ tài khoản thắng có `upload_tasks`. Tài khoản thắng inactive vẫn tải
+  và render theo cấu hình của nó nhưng không tạo upload task; tài khoản khác
+  không nhận lại video đó. Discovery chỉ đánh `skipped` khi mọi tài khoản của
+  kênh đều từ chối giờ/thứ hoặc `video_type`.
 
 Cột nullable có ý nghĩa kế thừa (NULL = lấy global): `split_enabled`,
 `overlay_enabled`, `publish_enabled`. `output_dir = ''` dùng thư mục chung.
@@ -192,6 +317,10 @@ Cột nullable có ý nghĩa kế thừa (NULL = lấy global): `split_enabled`,
 chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
 
 ## 5. Quy tắc xử lý video hiện tại
+
+- Mỗi phần render xong được lưu artifact và tạo `upload_tasks` + job upload
+  ngay, không đợi render đủ các phần; upload worker có thể đăng phần 1 trong
+  lúc phần 2 đang cắt. Caption/số phần dùng `total_parts` tính trước vòng render.
 
 - Đầu ra cố định 9:16, canvas 1080×1920, nền đen, `scale + pad`. Mặc định CPU
   `libx264 -crf 18 -pix_fmt yuv420p`.
@@ -246,7 +375,9 @@ chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
 
 Cấu hình xử lý/đăng nằm trong tài khoản TikTok. Dialog tài khoản điền sẵn
 default từ `Settings`; global còn là default/fallback. Caption cố định + AI
-cấu hình chung ở Settings; tài khoản chỉ chọn nguồn caption và hashtag.
+cấu hình chung ở Settings; tài khoản chỉ chọn nguồn caption và hashtag. Tài
+khoản có thể bật **Chỉ điền hashtag lên mô tả** để bỏ title và part marker;
+hashtag lấy từ AI khi nguồn caption là `ai`, ngược lại lấy ô Hashtag caption.
 
 - `active = 1`: dùng account cho route, cắt video và đăng.
 - `region`: mã ISO-2 (ví dụ `US`, `MX`, `VN`); trống thì bỏ qua kiểm tra. Khi có
@@ -259,13 +390,28 @@ cấu hình chung ở Settings; tài khoản chỉ chọn nguồn caption và ha
   trống). Sửa tài khoản giữ ID đã lưu kể cả khi GPM không chạy.
 - Card tài khoản có nút **Nhân bản**: copy toàn bộ cấu hình sang tài khoản mới,
   tạo ở trạng thái tạm dừng để chọn profile rồi bật.
+- Card tài khoản có nút **Test đăng video**: dialog nhập file video, **Title**,
+  **Hashtag** (mặc định lấy hashtag tài khoản) và ô **Bấm đăng ở bước cuối**
+  (mặc định không tích). App chạy luồng GPM/Playwright thật, ghi log từng bước
+  (`TikTok manual upload`, `TikTok: ...`) vào Nhật ký. Caption khi test:
+  title dòng đầu, toàn bộ hashtag dòng cuối; hashtag lỡ nằm trong ô title
+  cũng được tách xuống dòng cuối; app log nguyên caption
+  (`TikTok manual upload caption:`) trước khi gõ. Không tích: vẫn tải
+  video, chờ TikTok xử lý xong và nút Đăng active rồi dừng trước bước bấm
+  đăng, đóng profile. Có tích: bấm Post như upload thật.
+  Chỉ tăng `posts_today` khi thật sự đăng. Profile do app mở luôn được đóng
+  sau test, kể cả khi test lỗi. Lỗi test (kể cả timeout) ghi đầy đủ vào Nhật
+  ký mức ERROR; toast lỗi giữ 15 giây kèm nhắc xem Nhật ký.
 - `active = 0`:
   - **Vẫn** tải video, kêu chuông, cắt/render theo đúng cấu hình tài khoản
     (speed, zoom, split, overlay, background, caption, AI, output).
   - **Không** tạo `upload_tasks` mới, không mở GPM profile, không đăng.
   - Job upload đã có trong queue sẽ báo `ManualAction`: tài khoản đang tắt.
-  - Dùng link video bỏ qua `active`, vẫn dùng tài khoản theo ID.
-  - Video đã xử lý trong lúc tắt **không tự vào queue lại** khi bật lại.
+  - Dùng link video vẫn chạy download/process cho tài khoản theo ID, nhưng
+    không tạo upload task khi tài khoản inactive.
+  - Video đã xử lý trong lúc tắt **không tự vào queue lại** khi bật lại; thêm
+    lại link video thì tái dùng file + caption cũ và tạo upload task (nếu tài
+    khoản đã bật).
 
 Caption khi đăng:
 
@@ -282,8 +428,10 @@ Caption khi đăng:
   (+ `({part})` nếu nhiều phần) rồi hashtag của tài khoản ở dòng dưới.
 - AI dùng OpenAI-compatible: global config trước, field trống fallback cột AI cũ
   của tài khoản; lỗi thì fallback caption fixed/title/hashtag.
-- Caption AI có cấu trúc: title YouTube dòng đầu, nội dung AI (hashtag) dòng
-  dưới; `({part})` gắn vào dòng title.
+- Caption AI có cấu trúc: title YouTube dòng đầu, nội dung AI ở giữa và toàn
+  bộ hashtag gom về **dòng cuối** (AI trả hashtag ở đầu/giữa dòng cũng được
+  tách ra, tránh hashtag chen vào giữa title/nội dung); `({part})` gắn vào
+  dòng title.
 - Hashtag vẫn lấy từ tài khoản TikTok.
 - Không còn dùng `caption_include_title`, `caption_include_hashtags`,
   `hashtag_source` cho flow tài khoản; các field này chỉ còn trong Settings cũ.
@@ -322,17 +470,35 @@ chung khóa này.
 - `queue_video_link`: tạo/tái dùng `media_items`, lưu `channel_id` YouTube thật
   của video lấy từ yt-dlp (fallback `test_account_<id>` khi không lấy được) để
   Nhật ký, bảng Video và panel Hoạt động tính video là của kênh đó; enqueue
-  download với payload `{"test_account_id": id, "is_test": 1}`.
-- Download/process mang payload; process dùng account override kể cả inactive.
-- Output vào `output_dir` của tài khoản; upload task `is_test=1`,
-  status `test_ready`, **không tạo upload job**, không tự đăng. Queue hiện
-  trạng thái **Sẵn sàng đăng tay**.
-- UploadHandler có guard không bao giờ đăng task test.
+  download với payload `{"test_account_id": id}` (không còn `is_test`) và key
+  `link:<account_id>:<video_id>:<time_ns>`.
+- Download/process mang payload `test_account_id` để route thẳng tài khoản đã
+  chọn, kể cả khi tài khoản inactive (vẫn tải/cắt, chỉ chặn upload task).
+- Sau khi tải xong, link cũng prewarm GPM profile của đúng tài khoản đã chọn
+  nếu tài khoản `active=1` và `publish_enabled` cho phép đăng. Payload
+  `is_test=1` thì không mở profile.
+- Dùng link không áp dụng **Khung giờ bỏ qua** / **Nhận video thứ trong tuần**
+  của kênh: người dùng đã tự chọn video và tài khoản nên video vẫn tải và xử
+  lý, không bị `skipped` theo khung giờ nhận.
+- Output vào `output_dir` của tài khoản; process xong tạo upload task thật
+  (`is_test=0`, status `pending`) và enqueue upload job. Tài khoản `active=1`
+  thì pipeline đăng bình thường; `active=0` thì không tạo upload task.
+- Thêm lại cùng link sẽ tái dùng kết quả cũ: đủ file `rendered` + caption trong
+  `media_items` thì tạo/tiếp tục upload task và upload job ngay (không tải/cắt
+  lại); chỉ còn file `download` thì enqueue `process` với key mới; không còn
+  file nào thì tải lại. Process job của link có key `...:link:<time_ns>` nên
+  không bị job cũ đã completed chặn.
+- UploadHandler vẫn có guard không bao giờ đăng task `is_test=1` (chỉ còn job
+  test cũ trong DB).
 
 ## 9. Chuông, thời gian, UI
 
-- Chuông kêu **ngay khi bắt đầu download**, dùng `notification_sound` của
-  tài khoản route/test. Hỗ trợ WAV/MP3 (MP3 convert tạm qua ffmpeg).
+- Chuông kêu **ngay khi nhận video mới** (discover), dùng `notification_sound`
+  của tài khoản nhận video (hoặc tài khoản test với luồng dùng link); trường
+  hợp chưa phân loại được video thì kêu sau khi tải xong. Hỗ trợ WAV/MP3
+  (MP3 convert tạm qua ffmpeg). Tài khoản
+  có `bell_enabled=0` (checkbox "Bật chuông khi nhận video mới", mặc định
+  bật) thì không kêu chuông.
 - Chuông lặp theo `notification_bell_seconds` (mặc định 15 giây, sửa ở Cài đặt
   chung), nút **Tắt chuông** ở status bar khi đang kêu.
 - Panel Trạng thái hoạt động hiện số job đang chạy và đang chờ của từng tầng,
@@ -350,10 +516,11 @@ chung khóa này.
   màu đúng theo theme.
 - Tổng quan: nút **Tạm dừng**, **Kill job** (đỏ, xác nhận trước khi dừng job
   đang chạy), **Bắt đầu**.
-- Trang **Hàng đợi job**: bảng chỉ đọc toàn bộ `jobs` (mã, loại, video, trạng
-  thái, lần thử/thử tối đa, tạo lúc, cập nhật, lỗi), mới nhất trước, màu trạng
-  thái Lỗi/Cần xử lý/Đã hủy/Hoàn tất; `Làm mới` giữ trang hiện tại, mở lại tab
-  tự refresh.
+- Trang **Hàng đợi job**: bảng toàn bộ `jobs` (mã, loại, video, trạng thái,
+  lần thử/thử tối đa, tạo lúc, cập nhật, lỗi), mới nhất trước, màu trạng thái
+  Lỗi/Cần xử lý/Đã hủy/Hoàn tất; chọn dòng rồi bấm **Thử lại**/**Bỏ qua** cho
+  job `manual_action`/`failed`; `Làm mới` giữ trang hiện tại, mở lại tab tự
+  refresh.
 - Trang **GPM Profile**: bảng chỉ đọc profile GPM (tên, ID, trình duyệt,
   proxy, ghi chú) đọc từ GPM API v3 khi mở trang hoặc bấm **Làm mới**; dùng
   `gpm_api_url` + cổng thật trong `api_port.dat` cạnh `gpm_exe_path`. GPM Login
@@ -416,7 +583,8 @@ chung khóa này.
 - Chuột không đổi giá trị `QSpinBox/QDoubleSpinBox/QComboBox` (wheel guard
   trong `main_window.run`).
 - Cài đặt → **GPM profile**: ô đường dẫn `GPMLogin.exe` (lưu
-  `gpm_exe_path`), GPM API URL và tự đóng/mở lại profile. Khi lưu, nếu file
+  `gpm_exe_path`), GPM API URL và tự đóng/mở lại profile. Không còn ô thời
+  gian chờ VPN; app dùng bậc chờ cố định 10/20/30/30/30 giây. Khi lưu, nếu file
   `api_port.dat` nằm cạnh exe và URL là localhost thì API URL được đổi sang
   đúng cổng GPM đang ghi (ví dụ 12554 thay vì mặc định 9495). Nút **Tải danh
   sách profile** gọi GPM API v3 `/api/v3/profiles`; tải thành công thì lưu
@@ -450,9 +618,9 @@ chung khóa này.
   Nhóm **Khung giờ bỏ qua** dạng hàng: mỗi khung chọn **Từ**/**Đến** bằng
   ô giờ `HH:MM` (UTC+7, hỗ trợ qua nửa đêm như 22:00-06:00), nút **+ Thêm
   khung** và **✕** xóa từng khung. Dải 24h bên dưới tô màu các giờ bị chặn.
-  Ngay dưới là **Đăng thứ trong tuần**: 7 ô tích `T2`…`T7`, `CN` chọn các
-  thứ được nhận video; bỏ trống = nhận mọi ngày. Ngày tính theo giờ đăng
-  YouTube (UTC+7); video đăng ngoài các thứ đã tích bị bỏ qua.
+  Ngay dưới là **Nhận video thứ trong tuần**: 7 ô tích `T2`…`T7`, `CN` chọn
+  các thứ được nhận video; bỏ trống = nhận mọi ngày. Ngày tính theo lúc nhận
+  video (UTC+7); video nhận ngoài các thứ đã tích bị bỏ qua.
   Không còn nhập chuỗi tự do; giờ bắt đầu trùng giờ kết thúc thì chặn lưu.
   Enter trong ô giờ không kích hoạt lưu; chỉ bấm nút **Save** mới lưu.
   Cột **Cấu hình xử lý** hiện tốc độ + zoom hiệu dụng, trim, khung giờ bỏ
@@ -484,15 +652,17 @@ chung khóa này.
 - WebSub push và **thông báo YouTube trên Windows** cùng phát hiện video mới;
   cái nào tới trước thì tải trước, `media_items.youtube_video_id` UNIQUE +
   `INSERT OR IGNORE` đảm bảo không tạo trùng. Không còn RSS fallback.
-- Khung giờ bỏ qua theo kênh: `YouTubeService.discover` đổi `published_at`
-  sang UTC+7 rồi so với `channel_route_sources.skip_hours`; trúng khung thì
-  lưu video với `status='skipped'` + lý do và không tạo job download. Áp dụng
-  tương tự cho `post_weekdays`: video đăng ngoài các thứ đã chọn bị `skipped`.
-  Nếu
-  thông báo YouTube tạo video trước khi có giờ đăng (WebSub tới sau) thì
-  WebSub chuyển video còn `discovered` sang `skipped` và hủy job download còn
-  `queued`/`retry_wait`.
-- WebSub server mặc định `127.0.0.1:8000`, callback `/webhook`.
+- Khung giờ bỏ qua theo kênh: `YouTubeService.discover` lấy **thời điểm nhận
+  video** (WebSub push hoặc lúc đọc thông báo Windows; khi test có thể truyền
+  `received_at`), đổi sang UTC+7 rồi so với `skip_hours` của **mọi** route gắn
+  với kênh; chỉ khi tất cả tài khoản đều từ chối thì mới lưu video
+  `status='skipped'` + lý do và không tạo job download. Áp dụng tương tự cho
+  `post_weekdays`. Giờ đăng YouTube (`published_at`) chỉ để hiển thị, không
+  tham gia lọc và không chuyển video đã nhận sang `skipped` nữa.
+- WebSub server mặc định `127.0.0.1:8000`, callback `/webhook`. Tích chọn
+  `webhook_random_port` thì mỗi lần WebSub khởi động (Bắt đầu, lưu thay đổi
+  WebSub) chọn ngẫu nhiên một port trống trong 49152–65535 (thử lại khi trùng);
+  quick tunnel và log dùng port thật đang lắng nghe qua `WebSubService.port`.
 - Domain public lấy từ `settings.websub_public_domain`: domain cố định trong Cài
   đặt, hoặc URL Cloudflare quick tunnel khi bật `cloudflare_quick_tunnel`.
 - Quick tunnel (tùy chọn, mặc định tắt): khi bấm Bắt đầu app tự tải
@@ -628,15 +798,22 @@ file sửa chưa commit (CUDA, caption global, download quality, cookie, UI tabl
 - Job idempotency key phải giữ ổn định; test job dùng key riêng để chạy lặp.
 - Upload luôn qua GPM profile; không quay lại CDP.
 - Task test `is_test` tuyệt đối không được đăng.
+- Bắt đầu app tuyệt đối không tự chạy lại job chưa xong (mọi loại job, mọi
+  phiên); job có sẵn lúc bấm Bắt đầu bị giữ ở `manual_action` trong **Cần bạn
+  xử lý** cho tới khi bấm **Thử lại** hoặc **Bỏ qua**. Job upload cũ còn nhắc
+  bấm **Thử lại đăng** trong Hàng đợi; muốn dừng hẳn thì bấm **Hủy đăng**
+  (`cancelled`); task `posting` không bao giờ tự chạy lại.
 - Tài khoản inactive vẫn dùng config để cắt; chỉ chặn GPM/đăng.
 - Bộ lọc video dài/Short và cấu hình xử lý riêng (tốc độ, zoom, bỏ đầu/cuối)
   nằm ở `channel_route_sources` (theo kênh YouTube), không phải ở tài khoản
   TikTok. `follow_account=1` (mặc định) nghĩa là kế thừa toàn bộ từ tài khoản;
   `= 0` dùng giá trị riêng của kênh, speed kênh = 0 vẫn fallback về speed tài
   khoản.
-- Khung giờ bỏ qua (`skip_hours`) tính theo giờ đăng UTC+7; video trúng khung
-  bị `skipped` và không tạo/hủy job download. Thứ được nhận
-  (`post_weekdays`, rỗng = mọi ngày) cũng tính theo ngày đăng UTC+7.
+- Khung giờ bỏ qua (`skip_hours`) tính theo lúc nhận video (UTC+7); video
+  nhận trong khung bị `skipped` và không tạo job download. Thứ được nhận
+  (`post_weekdays`, rỗng = mọi ngày) cũng tính theo ngày nhận video UTC+7.
+  Giờ đăng YouTube không tham gia lọc. **Dùng link video** bỏ qua hai bộ lọc
+  thời gian này vì người dùng đã chọn video và tài khoản bằng tay.
 - Video Short không bao giờ chèn caption overlay lên hình.
 - File video đặt tên `{title}_{N}.mp4`; caption `{title} ({N})` khi nhiều phần.
 - Chỉ WebSub và thông báo YouTube trên Windows phát hiện video mới; không thêm

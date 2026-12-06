@@ -15,6 +15,14 @@ Ngày: 2026-11-10
   - AI gọi OpenAI-compatible `chat/completions`, dùng system prompt + title,
     fallback về hashtag cố định nếu API lỗi.
 
+## Chỉ điền hashtag (2026-12-06)
+
+- Tài khoản có checkbox **Chỉ điền hashtag lên mô tả (bỏ title)**
+  (`tiktok_accounts.caption_hashtags_only`).
+- Nguồn caption `ai`: lấy hashtag AI sinh; AI lỗi hoặc không có hashtag thì
+  dùng ô Hashtag caption. Nguồn `fixed`: dùng ô Hashtag caption.
+- Caption chỉ hashtag, không có title và không có hậu tố `(N)` của part.
+
 ## Đã hoàn thiện (2026-11-11)
 
 - `UploadHandler._fill_tiktok_caption` giờ gõ đủ description: text/title trước,

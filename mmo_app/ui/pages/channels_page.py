@@ -61,7 +61,7 @@ def _processing_label(channel: dict) -> str:
         label += f" · tránh {skip_hours}"
     post_weekdays = channel.get("post_weekdays") or ""
     if post_weekdays:
-        label += f" · đăng {post_weekday_names(post_weekdays)}"
+        label += f" · nhận {post_weekday_names(post_weekdays)}"
     video_type = channel.get("video_type")
     if video_type == "long":
         label += " · chỉ video dài"
@@ -292,7 +292,9 @@ class ChannelsPage(QWidget):
                 trim_start_seconds=values["trim_start_seconds"],
                 trim_end_seconds=values["trim_end_seconds"],
                 skip_hours=values["skip_hours"],
-                post_weekdays=values["post_weekdays"])
+                post_weekdays=values["post_weekdays"],
+                old_account_id=(
+                    int(channel["account_id"]) if channel.get("account_id") else None))
         except (TypeError, ValueError) as exc:
             show_toast(self, str(exc), "error")
             return
@@ -301,13 +303,17 @@ class ChannelsPage(QWidget):
 
     def _delete_channel(self, channel: dict) -> None:
         label = channel["title"] or channel["channel_id"]
+        account = channel.get("account_name")
+        target = f"kênh {label} của tài khoản {account}" if account else f"kênh {label}"
         if QMessageBox.question(
             self, "Xóa kênh theo dõi",
-            f"Xóa theo dõi kênh {label}?\nVideo đã tải/xử lý vẫn được giữ lại.",
+            f"Xóa theo dõi {target}?\nVideo đã tải/xử lý vẫn được giữ lại.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         ) != QMessageBox.Yes:
             return
-        self.repository.delete_channel(channel["channel_id"])
+        self.repository.delete_channel(
+            channel["channel_id"],
+            int(channel["account_id"]) if channel.get("account_id") else None)
         self._sync_settings_channels()
         self.refresh()
         show_toast(self, f"Đã xóa kênh {label}.", "success")

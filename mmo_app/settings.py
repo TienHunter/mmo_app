@@ -36,6 +36,7 @@ class Settings:
     quick_tunnel_url: str = ""
     webhook_host: str = "127.0.0.1"
     webhook_port: int = 8000
+    webhook_random_port: bool = False
     websub_renew_interval_seconds: int = 3600
     subscription_lease_seconds: int = 864000
     worker_poll_seconds: int = 3

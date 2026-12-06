@@ -33,11 +33,14 @@ class CloudflareQuickTunnel:
 
     def __init__(self, settings: Settings, updater: BinaryUpdater,
                  event: Callable[[str, str], None] | None = None,
-                 on_recovered: Callable[[], None] | None = None):
+                 on_recovered: Callable[[], None] | None = None,
+                 local_port: Callable[[], int] | None = None):
         self.settings = settings
         self.updater = updater
         self.event = event or (lambda _level, _message: None)
         self.on_recovered = on_recovered or (lambda: None)
+        # WebSub may listen on a random port, so ask it for the bound port.
+        self.local_port = local_port or (lambda: int(self.settings.webhook_port))
         self.process: subprocess.Popen | None = None
         self._reader: threading.Thread | None = None
         self._monitor: threading.Thread | None = None
@@ -154,7 +157,7 @@ class CloudflareQuickTunnel:
         host = (self.settings.webhook_host or "127.0.0.1").strip()
         if host in {"0.0.0.0", "::", "[::]"}:
             host = "127.0.0.1"
-        local_url = f"http://{host}:{int(self.settings.webhook_port)}"
+        local_url = f"http://{host}:{int(self.local_port())}"
         self.event(
             "info",
             f"Cloudflare quick tunnel: đang chạy {binary.name} cho {local_url}")

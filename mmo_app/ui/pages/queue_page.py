@@ -20,7 +20,9 @@ from ..services.repository import UIRepository, format_local_time
 
 UPLOAD_STATUS_LABELS = {
     "pending": "Chờ đăng",
+    "posting": "Đã bấm đăng (chờ xác nhận)",
     "completed": "Đã đăng",
+    "cancelled": "Đã hủy đăng",
     "test_ready": "Sẵn sàng đăng tay",
     "no_task": "Chưa xếp lịch",
 }
@@ -66,6 +68,18 @@ class QueuePage(QWidget):
             "được tạo bởi Đánh dấu đã đăng).")
         revert.clicked.connect(self._revert_posted)
         header_layout.addWidget(revert)
+        retry = QPushButton("Thử lại đăng")
+        retry.setToolTip(
+            "Đưa các dòng đang chọn về Chờ đăng và xếp lại job upload. "
+            "Dòng đang đăng dở thì chờ job kết thúc.")
+        retry.clicked.connect(self._retry_upload)
+        header_layout.addWidget(retry)
+        stop = QPushButton("Hủy đăng")
+        stop.setToolTip(
+            "Hủy các dòng đang chọn: video không được đăng tự động nữa "
+            "cho tới khi bấm Thử lại đăng.")
+        stop.clicked.connect(self._cancel_upload)
+        header_layout.addWidget(stop)
         refresh = QPushButton("Làm mới")
         refresh.clicked.connect(lambda: self.refresh())
         header_layout.addWidget(refresh)
@@ -172,11 +186,49 @@ class QueuePage(QWidget):
             if self.repository.revert_upload_task_posted(self._page_rows[row]):
                 reverted += 1
         if not reverted:
-            show_toast(self, "Chọn dòng đang ở trạng thái Đã đăng để thu hồi.", "warning")
+            show_toast(
+                self,
+                "Chọn dòng Đã đăng hoặc Đã bấm đăng (chờ xác nhận) để thu hồi.",
+                "warning")
             return
         self.refresh(keep_page=True)
         show_toast(
             self, f"Đã thu hồi {reverted} video về Chờ đăng.", "success")
+
+    def _selected_tasks(self) -> list[dict]:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        return [self._page_rows[row] for row in rows if row < len(self._page_rows)]
+
+    def _retry_upload(self) -> None:
+        retried = sum(
+            1 for task in self._selected_tasks()
+            if self.repository.retry_upload_task(task))
+        if not retried:
+            show_toast(
+                self,
+                "Chọn dòng Chờ đăng hoặc Đã hủy đăng để thử lại (dòng đang "
+                "đăng dở phải chờ job kết thúc).",
+                "warning")
+            return
+        self.refresh(keep_page=True)
+        show_toast(
+            self, f"Đã xếp lại upload cho {retried} video.", "success")
+
+    def _cancel_upload(self) -> None:
+        cancelled = sum(
+            1 for task in self._selected_tasks()
+            if self.repository.cancel_upload_task(task))
+        if not cancelled:
+            show_toast(
+                self,
+                "Chọn dòng Chờ đăng để hủy. Dòng đã bấm đăng dùng Đánh dấu "
+                "đã đăng hoặc Thu hồi đã đăng.",
+                "warning")
+            return
+        self.refresh(keep_page=True)
+        show_toast(
+            self, f"Đã hủy đăng {cancelled} video; bấm Thử lại đăng để xếp lại.",
+            "success")
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)

@@ -146,7 +146,11 @@ class VideosPage(QWidget):
         self.channel.blockSignals(True)
         self.channel.clear()
         self.channel.addItem("Tất cả kênh", "")
+        seen: set[str] = set()
         for channel in self.repository.list_channels():
+            if channel["channel_id"] in seen:
+                continue
+            seen.add(channel["channel_id"])
             label = channel["title"] or channel["channel_id"]
             self.channel.addItem(label, channel["channel_id"])
         index = self.channel.findData(current)

@@ -52,10 +52,12 @@ DOWNLOAD_FORMATS = {
     "av1_720": "bv*[height<=720][vcodec^=av01]+ba[acodec^=mp4a]/bv*[height<=720]+ba/b[height<=720]/b",
 }
 
-ROUTE_ACCOUNT_SQL = """
+ROUTE_ACCOUNTS_SQL = """
 SELECT a.*, s.background_path AS route_background_path,
        s.speed AS route_speed, s.video_type AS route_video_type,
        s.follow_account AS route_follow_account,
+       s.skip_hours AS route_skip_hours,
+       s.post_weekdays AS route_post_weekdays,
        s.zoom_width_percent AS route_zoom_width,
        s.zoom_height_percent AS route_zoom_height,
        s.trim_start_seconds AS route_trim_start,
@@ -63,7 +65,26 @@ SELECT a.*, s.background_path AS route_background_path,
 FROM channel_route_sources s
 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
 JOIN tiktok_accounts a ON a.id=r.account_id
-WHERE s.channel_id=? ORDER BY r.id LIMIT 1
+WHERE s.channel_id=? ORDER BY r.id
+"""
+
+ROUTE_ACCOUNT_SQL = ROUTE_ACCOUNTS_SQL + " LIMIT 1"
+
+MEDIA_ROUTE_ACCOUNT_SQL = """
+SELECT a.*, s.background_path AS route_background_path,
+       s.speed AS route_speed, s.video_type AS route_video_type,
+       s.follow_account AS route_follow_account,
+       s.zoom_width_percent AS route_zoom_width,
+       s.zoom_height_percent AS route_zoom_height,
+       s.trim_start_seconds AS route_trim_start,
+       s.trim_end_seconds AS route_trim_end
+FROM media_items m
+JOIN channel_route_sources s ON s.channel_id=m.channel_id
+JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+JOIN tiktok_accounts a ON a.id=r.account_id
+WHERE m.id=?
+ORDER BY (r.account_id = m.upload_account_id) DESC, r.id
+LIMIT 1
 """
 
 
@@ -130,9 +151,9 @@ def post_weekday_names(raw: str) -> str:
     return ", ".join(WEEKDAY_NAMES[day] for day in parse_post_weekdays(raw))
 
 
-def published_outside_post_weekdays(published_at: str, raw: str) -> bool:
-    """True when the UTC+7 publish weekday is not one of the configured days."""
-    text = str(published_at or "").strip()
+def published_outside_post_weekdays(received_at: str, raw: str) -> bool:
+    """True when the UTC+7 weekday of the given time is not configured."""
+    text = str(received_at or "").strip()
     if not text:
         return False
     try:
@@ -150,9 +171,9 @@ def published_outside_post_weekdays(published_at: str, raw: str) -> bool:
     return published.astimezone(LOCAL_TZ).weekday() not in allowed
 
 
-def published_in_skip_hours(published_at: str, raw: str) -> bool:
-    """True when the YouTube publish time (shown in UTC+7) is in a skip range."""
-    text = str(published_at or "").strip()
+def published_in_skip_hours(received_at: str, raw: str) -> bool:
+    """True when the given time (shown in UTC+7) is in a skip range."""
+    text = str(received_at or "").strip()
     if not text:
         return False
     try:
@@ -212,6 +233,39 @@ def channel_account(connection, channel_id: str | None):
     if not channel_id:
         return None
     return connection.execute(ROUTE_ACCOUNT_SQL, (channel_id,)).fetchone()
+
+
+def channel_accounts(connection, channel_id: str | None) -> list:
+    """Every TikTok account following a YouTube channel, in route priority order."""
+    if not channel_id:
+        return []
+    return connection.execute(ROUTE_ACCOUNTS_SQL, (channel_id,)).fetchall()
+
+
+def route_accepts(row, published_at: str, duration: float | None = None,
+                  dimensions: tuple[int, int] | None = None) -> bool:
+    """True when the account's route filters accept this YouTube video."""
+    hours = str(row["route_skip_hours"] or "")
+    if hours and published_in_skip_hours(published_at, hours):
+        return False
+    weekdays = str(row["route_post_weekdays"] or "")
+    if weekdays and published_outside_post_weekdays(published_at, weekdays):
+        return False
+    video_filter = str(row["route_video_type"] or "all")
+    if video_filter != "all" and duration is not None:
+        if video_kind(duration, dimensions) != video_filter:
+            return False
+    return True
+
+
+def select_channel_account(connection, channel_id: str | None, published_at: str,
+                           duration: float | None = None,
+                           dimensions: tuple[int, int] | None = None):
+    """First route (by route id) that accepts the video; exclusive per video."""
+    for row in channel_accounts(connection, channel_id):
+        if route_accepts(row, published_at, duration, dimensions):
+            return row
+    return None
 
 
 class NotificationBell:
@@ -558,10 +612,13 @@ class YouTubeService:
                     (video_id, channel_id or f"test_account_{int(account_id)}", title,
                      f"https://www.youtube.com/watch?v={video_id}"),
                 ).lastrowid)
+        if ProcessHandler(self.db, self.settings).resume_link(
+                media_id, int(account_id)):
+            return media_id
         self.db.enqueue(
             "download", media_id,
-            f"test:{int(account_id)}:{video_id}:{time.time_ns()}",
-            json.dumps({"test_account_id": int(account_id), "is_test": 1}),
+            f"link:{int(account_id)}:{video_id}:{time.time_ns()}",
+            json.dumps({"test_account_id": int(account_id)}),
         )
         self.db.event(
             None, "INFO",
@@ -589,88 +646,127 @@ class YouTubeService:
 
     @staticmethod
     def _skip_message(connection, channel_id: str,
-                      published_at: str) -> str:
-        row = connection.execute(
-            """SELECT s.skip_hours, s.post_weekdays FROM channel_route_sources s
-               JOIN channel_routes r ON r.id=s.route_id AND r.active=1
-               WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
-            (channel_id,),
-        ).fetchone()
-        hours = str(row["skip_hours"] or "") if row else ""
-        weekdays = str(row["post_weekdays"] or "") if row else ""
-        in_hours = bool(hours) and published_in_skip_hours(published_at, hours)
-        outside_weekdays = published_outside_post_weekdays(published_at, weekdays)
-        if not in_hours and not outside_weekdays:
+                      received_at: str) -> str:
+        rows = channel_accounts(connection, channel_id)
+        if not rows:
+            return ""
+        reasons: list[str] = []
+        for row in rows:
+            if route_accepts(row, received_at):
+                return ""
+            hours = str(row["route_skip_hours"] or "")
+            weekdays = str(row["route_post_weekdays"] or "")
+            if hours and published_in_skip_hours(received_at, hours):
+                reasons.append(f"bỏ qua khung giờ {normalize_skip_hours(hours)}")
+            if weekdays and published_outside_post_weekdays(received_at, weekdays):
+                reasons.append(
+                    f"chỉ nhận video nhận vào {post_weekday_names(weekdays)}")
+        reasons = list(dict.fromkeys(reasons))
+        if not reasons:
             return ""
         try:
-            published = datetime.fromisoformat(
-                str(published_at).replace("Z", "+00:00"))
-            reasons: list[str] = []
-            if in_hours:
-                reasons.append(f"bỏ qua khung giờ {normalize_skip_hours(hours)}")
-            if outside_weekdays:
-                reasons.append(
-                    f"chỉ nhận video đăng vào {post_weekday_names(weekdays)}")
+            received = datetime.fromisoformat(
+                str(received_at).replace("Z", "+00:00"))
         except ValueError:
             return ""
-        if published.tzinfo is None:
-            published = published.replace(tzinfo=timezone.utc)
-        local = published.astimezone(LOCAL_TZ)
+        if received.tzinfo is None:
+            received = received.replace(tzinfo=timezone.utc)
+        local = received.astimezone(LOCAL_TZ)
         return (
-            f"Bỏ qua video đăng lúc {local:%H:%M %d/%m/%Y} (UTC+7) vì kênh "
-            + " và ".join(reasons))
+            f"Bỏ qua video nhận lúc {local:%H:%M %d/%m/%Y} (UTC+7) vì mọi "
+            "tài khoản của kênh " + " và ".join(reasons))
 
-    def discover(self, video_id: str, channel_id: str, title: str, published_at: str = "") -> bool:
+    def discover(self, video_id: str, channel_id: str, title: str,
+                 published_at: str = "", received_at: str = "") -> bool:
+        # Filters use the time the app receives the video (WebSub push or
+        # Windows notification), not the YouTube publish time.
+        received_at = received_at or utc_now()
+        source_url = f"https://www.youtube.com/watch?v={video_id}"
         skip_message = ""
-        skipped_existing = False
+        rows = []
         with self.db.connect() as connection:
             skip_message = self._skip_message(
-                connection, channel_id, published_at)
+                connection, channel_id, received_at)
             existing = connection.execute(
                 "SELECT id,status FROM media_items WHERE youtube_video_id=?",
                 (video_id,),
             ).fetchone()
             if existing:
-                # The notification fast path may discover first without a
-                # publish time; apply the window when WebSub fills it in.
-                if skip_message and existing["status"] == "discovered":
-                    connection.execute(
-                        """UPDATE media_items SET status='skipped',
-                             error_message=?,updated_at=? WHERE id=?""",
-                        (skip_message, utc_now(), existing["id"]),
-                    )
-                    connection.execute(
-                        """UPDATE jobs SET status='cancelled',
-                             error_message=?,updated_at=?
-                           WHERE media_item_id=? AND kind='download'
-                             AND status IN ('queued','retry_wait')""",
-                        (skip_message, utc_now(), existing["id"]),
-                    )
-                    skipped_existing = True
-                else:
-                    return False
-            else:
-                cursor = connection.execute(
-                    """INSERT OR IGNORE INTO media_items(
-                         youtube_video_id,channel_id,title,source_url,published_at,
-                         status,error_message)
-                       VALUES (?,?,?,?,?,?,?)""",
-                    (video_id, channel_id, title,
-                     f"https://www.youtube.com/watch?v={video_id}", published_at,
-                     "skipped" if skip_message else "discovered",
-                     skip_message or None),
-                )
-                if cursor.rowcount == 0:
-                    return False
-                media_id = int(cursor.lastrowid)
-        if skipped_existing:
-            self.db.event(None, "INFO", skip_message)
-            return False
+                return False
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO media_items(
+                     youtube_video_id,channel_id,title,source_url,published_at,
+                     status,error_message)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (video_id, channel_id, title, source_url, published_at,
+                 "skipped" if skip_message else "discovered",
+                 skip_message or None),
+            )
+            if cursor.rowcount == 0:
+                return False
+            media_id = int(cursor.lastrowid)
+            rows = channel_accounts(connection, channel_id)
         if skip_message:
             self.db.event(None, "INFO", skip_message)
             return True
+        assigned, rejection = self._pick_upload_account(
+            channel_id, received_at, rows, source_url)
+        if rejection:
+            with self.db.connect() as connection:
+                connection.execute(
+                    "UPDATE media_items SET status='skipped',error_message=?,updated_at=? WHERE id=?",
+                    (rejection, utc_now(), media_id),
+                )
+            self.db.event(None, "INFO", rejection)
+            return True
+        if assigned:
+            with self.db.connect() as connection:
+                connection.execute(
+                    "UPDATE media_items SET upload_account_id=?,updated_at=? WHERE id=?",
+                    (int(assigned["id"]), utc_now(), media_id),
+                )
         self.db.enqueue("download", media_id, f"download:{video_id}")
+        if assigned:
+            # Ring the bell now; the GPM profile opens only after the download
+            # finishes and the posting account is final.
+            DownloadHandler(self.db, self.settings)._notify_download_started(
+                None, channel_id, title, account_id=int(assigned["id"]))
         return True
+
+    def _pick_upload_account(self, channel_id: str, received_at: str,
+                             rows: list, source_url: str):
+        """Choose the account that accepts the video; (account_or_None, reject)."""
+        if not rows:
+            return None, ""
+        duration = dimensions = None
+        type_filters = {
+            str(row["route_video_type"] or "all")
+            for row in rows
+            if str(row["route_video_type"] or "all") != "all"
+        }
+        metadata_ok = True
+        if type_filters:
+            metadata = DownloadHandler(
+                self.db, self.settings).fetch_metadata(source_url)
+            if metadata is None:
+                metadata_ok = False
+            else:
+                duration, dimensions = metadata
+        if not metadata_ok:
+            # Cannot classify the video yet; the download job decides later.
+            return None, ""
+        with self.db.connect() as connection:
+            assigned = select_channel_account(
+                connection, channel_id, received_at, duration, dimensions)
+        if assigned:
+            return assigned, ""
+        kind = video_kind(duration, dimensions)
+        label = "video short" if kind == "short" else "video dài"
+        filters = {value for value in type_filters if value != "all"}
+        target = next(iter(filters)) if filters else "all"
+        return None, (
+            f"Bỏ qua {label} khi nhận video vì mọi tài khoản của kênh chỉ tải "
+            f"{DownloadHandler._video_type_filter_label(target)}")
 
 
 class DownloadHandler:
@@ -711,12 +807,6 @@ class DownloadHandler:
             job_payload = json.loads(job["payload"] or "{}")
         except Exception:
             job_payload = {}
-        self._notify_download_started(
-            job["id"] if job and "id" in job.keys() else None,
-            media["channel_id"],
-            media["title"] or "",
-            account_id=job_payload.get("test_account_id"),
-        )
         target = Path(self.settings.download_dir) / \
             (media["channel_id"] or "unknown")
         target.mkdir(parents=True, exist_ok=True)
@@ -741,12 +831,14 @@ class DownloadHandler:
         if ffmpeg_binary and (ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
             options["ffmpeg_location"] = ffmpeg_binary
         orientation_filter = self._source_orientation_filter()
-        video_filter = self._channel_video_type(media["channel_id"])
+        video_filters = (
+            ["all"] if media["upload_account_id"]
+            else self._channel_video_filters(media["channel_id"]))
         binary = self.yt_dlp_binary(self.settings)
         if binary:
             self._run_binary_download(
                 binary, media, job, job_payload, target, orientation_filter,
-                video_filter, cookies_path, js_runtimes, ffmpeg_binary)
+                video_filters, cookies_path, js_runtimes, ffmpeg_binary)
             return
         try:
             import yt_dlp
@@ -754,7 +846,8 @@ class DownloadHandler:
             raise RuntimeError("Thiếu dependency yt-dlp") from exc
         with _hide_child_console_windows():
             with yt_dlp.YoutubeDL(options) as ydl:
-                if orientation_filter != "both" or video_filter != "all":
+                if orientation_filter != "both" or any(
+                        value != "all" for value in video_filters):
                     metadata = ydl.extract_info(
                         media["source_url"], download=False)
                     metadata_dimensions = self._metadata_dimensions(metadata)
@@ -769,21 +862,23 @@ class DownloadHandler:
                                 "INFO",
                                 "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
                             )
-                    if video_filter != "all":
+                    if any(value != "all" for value in video_filters):
                         duration = self._metadata_duration(metadata)
-                        if not self._video_type_allowed(duration, metadata_dimensions, video_filter):
+                        if not any(self._video_type_allowed(
+                                duration, metadata_dimensions, value)
+                                for value in video_filters):
                             self._skip_for_video_type(
                                 job, media, duration, metadata_dimensions,
-                                video_filter, "metadata trước khi tải")
+                                video_filters, "metadata trước khi tải")
                             return
                 info = ydl.extract_info(media["source_url"], download=True)
                 path = Path(ydl.prepare_filename(info))
         self._finish_download(
-            job, media, job_payload, path, orientation_filter, video_filter)
+            job, media, job_payload, path, orientation_filter, video_filters)
 
     def _run_binary_download(self, binary: str, media, job, job_payload,
                              target: Path, orientation_filter: str,
-                             video_filter: str, cookies_path: str,
+                             video_filters: list[str], cookies_path: str,
                              js_runtimes: dict, ffmpeg_binary: str) -> None:
         base = [binary, "--ignore-config", "--no-warnings",
                 "--no-progress", "--no-playlist", "--encoding", "utf-8"]
@@ -794,7 +889,8 @@ class DownloadHandler:
         if ffmpeg_binary and (
                 ffmpeg_binary != "ffmpeg" or Path(ffmpeg_binary).exists()):
             base += ["--ffmpeg-location", ffmpeg_binary]
-        if orientation_filter != "both" or video_filter != "all":
+        if orientation_filter != "both" or any(
+                value != "all" for value in video_filters):
             result = self._run_ytdlp_binary(
                 [*base, "--dump-single-json", "--skip-download",
                  media["source_url"]],
@@ -819,12 +915,13 @@ class DownloadHandler:
                         "INFO",
                         "Download: chưa lấy được hướng video từ metadata YouTube, sẽ tải rồi kiểm tra bằng ffprobe",
                     )
-            if video_filter != "all":
+            if any(value != "all" for value in video_filters):
                 duration = self._metadata_duration(metadata)
-                if not self._video_type_allowed(
-                        duration, dimensions, video_filter):
+                if not any(self._video_type_allowed(
+                        duration, dimensions, value)
+                        for value in video_filters):
                     self._skip_for_video_type(
-                        job, media, duration, dimensions, video_filter,
+                        job, media, duration, dimensions, video_filters,
                         "metadata trước khi tải")
                     return
         template = str(target / "%(title).180B [%(id)s].%(ext)s")
@@ -840,7 +937,7 @@ class DownloadHandler:
                 "yt-dlp binary kết thúc nhưng không trả đường dẫn file")
         self._finish_download(
             job, media, job_payload, Path(lines[-1]), orientation_filter,
-            video_filter)
+            video_filters)
 
     @staticmethod
     def _run_ytdlp_binary(args: list[str], timeout: int | None = None):
@@ -861,7 +958,9 @@ class DownloadHandler:
         return result
 
     def _finish_download(self, job, media, job_payload, path: Path,
-                         orientation_filter: str, video_filter: str = "all") -> None:
+                         orientation_filter: str,
+                         video_filters: list[str] | None = None) -> None:
+        video_filters = video_filters or ["all"]
         if not path.exists() and path.suffix.lower() != ".mp4":
             path = path.with_suffix(".mp4")
         if not path.is_file() or path.stat().st_size <= 0:
@@ -878,36 +977,119 @@ class DownloadHandler:
                 "INFO",
                 f"Download: video {self._orientation_name(dimensions)} khớp bộ lọc {self._orientation_filter_label(orientation_filter)}",
             )
-        if video_filter != "all":
+        preassigned_id = (
+            int(media["upload_account_id"]) if media["upload_account_id"] else None)
+        duration = dimensions = None
+        if not preassigned_id and any(
+                value != "all" for value in video_filters):
             duration = self._duration(path)
             dimensions = self._dimensions(path)
-            if not self._video_type_allowed(duration, dimensions, video_filter):
+            if not any(self._video_type_allowed(
+                    duration, dimensions, value) for value in video_filters):
                 self._skip_for_video_type(
-                    job, media, duration, dimensions, video_filter, "file đã tải")
+                    job, media, duration, dimensions, video_filters, "file đã tải")
                 return
+        skip_message = ""
         with self.db.connect() as connection:
-            cursor = connection.execute(
-                "INSERT OR IGNORE INTO artifacts(media_item_id,kind,path,size_bytes) VALUES (?,?,?,?)",
-                (media["id"], "download", str(path), path.stat().st_size),
-            )
-            artifact = connection.execute(
-                "SELECT id FROM artifacts WHERE media_item_id=? AND kind='download' AND path=?",
-                (media["id"], str(path)),
-            ).fetchone()
-            connection.execute(
-                "UPDATE media_items SET status='downloaded',updated_at=? WHERE id=?", (utc_now(), media["id"]))
+            if preassigned_id:
+                # Account was chosen at discovery; keep it and do not notify twice.
+                assigned = None
+                connection.execute(
+                    "INSERT OR IGNORE INTO artifacts(media_item_id,kind,path,size_bytes) VALUES (?,?,?,?)",
+                    (media["id"], "download", str(path), path.stat().st_size),
+                )
+                artifact = connection.execute(
+                    "SELECT id FROM artifacts WHERE media_item_id=? AND kind='download' AND path=?",
+                    (media["id"], str(path)),
+                ).fetchone()
+                connection.execute(
+                    "UPDATE media_items SET status='downloaded',updated_at=? WHERE id=?",
+                    (utc_now(), media["id"]))
+            else:
+                received_at = media["created_at"] or ""
+                # Dùng link: the user picked the video and account, so the
+                # channel's skip hours/weekdays must not block it.
+                link_account = job_payload.get("test_account_id")
+                assigned = (
+                    None if link_account else select_channel_account(
+                        connection, media["channel_id"], received_at,
+                        duration, dimensions))
+                if (assigned is None and not link_account
+                        and channel_accounts(
+                            connection, media["channel_id"])):
+                    skip_message = YouTubeService._skip_message(
+                        connection, media["channel_id"], received_at) or (
+                        "Download: bỏ qua video vì mọi tài khoản của kênh đều "
+                        "không nhận video này")
+                    connection.execute(
+                        "UPDATE media_items SET status='skipped',error_message=?,updated_at=? WHERE id=?",
+                        (skip_message, utc_now(), media["id"]),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO artifacts(media_item_id,kind,path,size_bytes) VALUES (?,?,?,?)",
+                        (media["id"], "download", str(path), path.stat().st_size),
+                    )
+                    artifact = connection.execute(
+                        "SELECT id FROM artifacts WHERE media_item_id=? AND kind='download' AND path=?",
+                        (media["id"], str(path)),
+                    ).fetchone()
+                    connection.execute(
+                        "UPDATE media_items SET status='downloaded',upload_account_id=?,updated_at=? WHERE id=?",
+                        (int(assigned["id"]) if assigned else None, utc_now(), media["id"]))
+        if skip_message:
+            self.db.event(
+                job["id"] if job and "id" in job.keys() else None,
+                "INFO", skip_message)
+            UploadHandler.close_idle_profile_for_channel(
+                self.db, self.settings, media["channel_id"],
+                job["id"] if job and "id" in job.keys() else None)
+            return
+        job_id = job["id"] if job and "id" in job.keys() else None
+        if not preassigned_id:
+            # Fallback path: discovery could not classify the video yet.
+            self._notify_download_started(
+                job_id, media["channel_id"], media["title"] or "",
+                account_id=(
+                    int(assigned["id"]) if assigned
+                    else job_payload.get("test_account_id")))
         process_payload = {"artifact_id": artifact["id"]}
         process_key = f"process:{media['id']}:{artifact['id']}"
+        if job_payload.get("test_account_id"):
+            process_payload["test_account_id"] = int(
+                job_payload["test_account_id"])
+            # A link re-run must process again even when an older job used this key.
+            process_key += f":link:{time.time_ns()}"
         if job_payload.get("is_test"):
             process_payload["is_test"] = 1
-            process_payload["test_account_id"] = int(job_payload["test_account_id"])
             process_key += f":test:{time.time_ns()}"
         self.db.enqueue(
             "process", media["id"], process_key, json.dumps(process_payload))
+        # The download is done, so the posting account is final: open its GPM
+        # profile and preload TikTok Studio while the video is processed.
+        if not job_payload.get("is_test"):
+            link_account_id = job_payload.get("test_account_id")
+            if link_account_id:
+                with self.db.connect() as connection:
+                    prewarm_account = connection.execute(
+                        "SELECT * FROM tiktok_accounts WHERE id=?",
+                        (int(link_account_id),),
+                    ).fetchone()
+            else:
+                prewarm_account = assigned
+                if preassigned_id and prewarm_account is None:
+                    with self.db.connect() as connection:
+                        prewarm_account = connection.execute(
+                            "SELECT * FROM tiktok_accounts WHERE id=?",
+                            (preassigned_id,),
+                        ).fetchone()
+            if prewarm_account is not None:
+                UploadHandler.prewarm_for_account(
+                    self.db, self.settings, prewarm_account)
 
     def _notify_download_started(self, job_id: int | None, channel_id: str | None,
                                  title: str, account_id: int | None = None) -> None:
-        """Ring the desktop bell as soon as the download starts."""
+        """Ring the desktop bell when a new video is received."""
         sound_path = ""
         with self.db.connect() as connection:
             account = (
@@ -916,6 +1098,11 @@ class DownloadHandler:
                 ).fetchone()
                 if account_id else channel_account(connection, channel_id)
             )
+            if account and not int(account["bell_enabled"] or 0):
+                self.db.event(
+                    job_id, "INFO",
+                    f"Thông báo: tài khoản {account['name']} đã tắt chuông")
+                return
             if account and "notification_sound" in account.keys():
                 sound_path = str(account["notification_sound"] or "").strip()
         if play_notification_bell(
@@ -924,29 +1111,61 @@ class DownloadHandler:
                 int(getattr(self.settings, "notification_bell_seconds", 15) or 15)):
             self.db.event(
                 job_id, "INFO",
-                f"Thông báo: đã phát chuông bắt đầu tải video: {title}")
+                f"Thông báo: đã phát chuông cho video mới: {title}")
         else:
             self.db.event(
                 job_id, "WARNING",
-                "Thông báo: không phát được chuông bắt đầu tải video")
+                "Thông báo: không phát được chuông cho video mới")
+
+    def fetch_metadata(self, url: str):
+        """Read (duration, dimensions) without downloading; None on failure."""
+        cookies_path = str(
+            getattr(self.settings, "youtube_cookies_path", "") or "").strip()
+        if cookies_path and not Path(cookies_path).is_file():
+            return None
+        js_runtimes = self.js_runtime_options()
+        binary = self.yt_dlp_binary(self.settings)
+        try:
+            if binary:
+                args = [binary, "--ignore-config", "--no-warnings",
+                        "--no-playlist", "--dump-single-json", "--skip-download"]
+                if cookies_path:
+                    args += ["--cookies", cookies_path]
+                if js_runtimes:
+                    args += ["--js-runtimes", next(iter(js_runtimes))]
+                result = self._run_ytdlp_binary([*args, url], timeout=120)
+                info = json.loads((result.stdout or "").strip())
+            else:
+                import yt_dlp
+                options = {"quiet": True, "noplaylist": True}
+                if cookies_path:
+                    options["cookiefile"] = cookies_path
+                if js_runtimes:
+                    options["js_runtimes"] = js_runtimes
+                with _hide_child_console_windows():
+                    with yt_dlp.YoutubeDL(options) as ydl:
+                        info = ydl.extract_info(url, download=False)
+        except Exception as exc:
+            LOGGER.warning(
+                "Cannot read YouTube metadata for %s: %s", url, exc)
+            return None
+        return self._metadata_duration(info), self._metadata_dimensions(info)
 
     def _source_orientation_filter(self) -> str:
         value = str(getattr(self.settings, "source_orientation_filter",
                     "both") or "both").strip().lower()
         return value if value in {"both", "landscape", "portrait"} else "both"
 
-    def _channel_video_type(self, channel_id: str | None) -> str:
+    def _channel_video_filters(self, channel_id: str | None) -> list[str]:
         if not channel_id:
-            return "all"
+            return ["all"]
         with self.db.connect() as connection:
-            row = connection.execute(
-                """SELECT s.video_type FROM channel_route_sources s
-                JOIN channel_routes r ON r.id=s.route_id AND r.active=1
-                WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
-                (channel_id,),
-            ).fetchone()
-        value = str(row["video_type"] or "all").strip().lower() if row else "all"
-        return value if value in VIDEO_TYPE_FILTERS else "all"
+            rows = channel_accounts(connection, channel_id)
+        filters = []
+        for row in rows:
+            value = str(row["route_video_type"] or "all").strip().lower()
+            filters.append(value if value in VIDEO_TYPE_FILTERS else "all")
+        return filters or ["all"]
 
     @classmethod
     def _metadata_duration(cls, info: dict | None) -> float | None:
@@ -967,12 +1186,13 @@ class DownloadHandler:
 
     def _skip_for_video_type(self, job, media, duration: float | None,
                              dimensions: tuple[int, int] | None,
-                             video_filter: str, source: str) -> None:
+                             video_filters: list[str], source: str) -> None:
         kind = video_kind(duration, dimensions)
         label = "video short" if kind == "short" else "video dài"
+        filters = {value for value in video_filters if value != "all"} or {"all"}
         message = (
-            f"Download: bỏ qua {label} từ {source} vì kênh chỉ tải "
-            f"{self._video_type_filter_label(video_filter)}"
+            f"Download: bỏ qua {label} từ {source} vì mọi tài khoản của kênh "
+            f"chỉ tải {self._video_type_filter_label(next(iter(filters)))}"
         )
         with self.db.connect() as connection:
             connection.execute(
@@ -981,6 +1201,9 @@ class DownloadHandler:
             )
         self.db.event(job["id"] if job and "id" in job.keys()
                       else None, "INFO", message)
+        UploadHandler.close_idle_profile_for_channel(
+            self.db, self.settings, media["channel_id"],
+            job["id"] if job and "id" in job.keys() else None)
 
     def _duration(self, source: Path) -> float | None:
         try:
@@ -1046,6 +1269,9 @@ class DownloadHandler:
             )
         self.db.event(job["id"] if job and "id" in job.keys()
                       else None, "INFO", message)
+        UploadHandler.close_idle_profile_for_channel(
+            self.db, self.settings, media["channel_id"],
+            job["id"] if job and "id" in job.keys() else None)
 
     def _dimensions(self, source: Path) -> tuple[int, int] | None:
         try:
@@ -1161,6 +1387,53 @@ class ProcessHandler:
         self.db, self.settings = database, settings
         self._encoder_cache: str | None = None
 
+    def resume_link(self, media_id: int, account_id: int) -> bool:
+        """Reuse files and caption from an earlier link run, then continue."""
+        with self.db.connect() as connection:
+            media = connection.execute(
+                "SELECT * FROM media_items WHERE id=?", (media_id,)).fetchone()
+            rendered = connection.execute(
+                """SELECT * FROM artifacts WHERE media_item_id=? AND kind='rendered'
+                   ORDER BY COALESCE(segment_index,1), id""",
+                (media_id,),
+            ).fetchall()
+            downloaded = connection.execute(
+                """SELECT * FROM artifacts WHERE media_item_id=? AND kind='download'
+                   ORDER BY id DESC""",
+                (media_id,),
+            ).fetchall()
+        caption = str(media["caption"] or "").strip() if media else ""
+        title = str(media["title"] or "") if media else ""
+        if rendered and caption and all(
+                Path(artifact["path"]).is_file() for artifact in rendered):
+            first_line = caption.splitlines()[0].strip()
+            title_based: bool | None = first_line == title.strip()
+            if first_line and not re.sub(r"#[^\s#]+", "", first_line).strip():
+                title_based = None  # saved hashtags-only caption
+            self._route_uploads(
+                media_id, title, account_id=account_id,
+                base_caption=caption, title_based=title_based)
+            self.db.event(
+                None, "INFO",
+                f"Dùng link video: dùng lại {len(rendered)} file đã cắt và caption "
+                "đã lưu, bỏ qua tải/cắt lại")
+            return True
+        for artifact in downloaded:
+            if Path(artifact["path"]).is_file():
+                self.db.enqueue(
+                    "process", media_id,
+                    f"process:{media_id}:{artifact['id']}:link:{time.time_ns()}",
+                    json.dumps({
+                        "artifact_id": int(artifact["id"]),
+                        "test_account_id": int(account_id),
+                    }),
+                )
+                self.db.event(
+                    None, "INFO",
+                    "Dùng link video: dùng lại file đã tải, tiếp tục xử lý video")
+                return True
+        return False
+
     def run(self, job) -> None:
         payload = json.loads(job["payload"])
         with self.db.connect() as connection:
@@ -1176,6 +1449,7 @@ class ProcessHandler:
         options = self._processing_options(
             media["channel_id"] if media else None,
             account_id=test_account_id,
+            media_id=media["id"] if media else None,
         )
         output = Path(options.output_dir or self.settings.output_dir)
         output.mkdir(parents=True, exist_ok=True)
@@ -1186,7 +1460,6 @@ class ProcessHandler:
                 job["id"], "INFO",
                 "Video short: không chèn caption overlay lên video")
             options = replace(options, overlay_enabled=False)
-        segments = []
         trim_start = max(0.0, float(options.trim_start_seconds or 0))
         trim_end = max(0.0, float(options.trim_end_seconds or 0))
         if trim_start + trim_end >= duration - 0.5:
@@ -1285,22 +1558,33 @@ class ProcessHandler:
                 "INFO",
                 f"Xử lý xong phần {index}/{total_parts}: {destination.name} — sẵn sàng đăng TikTok{account_label} ({destination}) | Thời gian cắt: {render_elapsed}",
             )
-            segments.append((index, destination))
-        with self.db.connect() as connection:
-            for index, path in segments:
+            with self.db.connect() as connection:
                 connection.execute(
                     """INSERT OR IGNORE INTO artifacts(media_item_id,kind,path,segment_index,size_bytes)
-                    VALUES (?,?,?,?,?)""", (media["id"], "rendered", str(path), index, path.stat().st_size)
+                    VALUES (?,?,?,?,?)""", (media["id"], "rendered", str(destination), index, destination.stat().st_size)
                 )
-            connection.execute(
-                "UPDATE media_items SET status='processed',updated_at=? WHERE id=?", (utc_now(), media["id"]))
-        self._route_uploads(
-            media["id"], media["title"] or "",
-            account_id=test_account_id, is_test=is_test,
-            base_caption=prepared_caption, title_based=prepared_title_based)
+                artifact = connection.execute(
+                    """SELECT id FROM artifacts WHERE media_item_id=?
+                       AND kind='rendered' AND path=?""",
+                    (media["id"], str(destination)),
+                ).fetchone()
+                connection.execute(
+                    """UPDATE media_items SET
+                         status=CASE WHEN status='uploaded' THEN status ELSE 'processed' END,
+                         updated_at=? WHERE id=?""",
+                    (utc_now(), media["id"]))
+            # Upload each part as soon as it is rendered, without waiting for
+            # the remaining parts.
+            self._route_uploads(
+                media["id"], media["title"] or "",
+                account_id=test_account_id, is_test=is_test,
+                base_caption=prepared_caption,
+                title_based=prepared_title_based,
+                artifact_id=int(artifact["id"]), total_parts=total_parts)
 
     def _processing_options(self, channel_id: str | None,
-                            account_id: int | None = None) -> ProcessingOptions:
+                            account_id: int | None = None,
+                            media_id: int | None = None) -> ProcessingOptions:
         row = None
         with self.db.connect() as connection:
             if account_id:
@@ -1313,7 +1597,11 @@ class ProcessHandler:
                 ).fetchone()
                 if not row:
                     raise RuntimeError("Tài khoản TikTok của video dùng link không tồn tại")
-            else:
+            elif media_id:
+                # Render once with the config of the account that wins the video.
+                row = connection.execute(
+                    MEDIA_ROUTE_ACCOUNT_SQL, (int(media_id),)).fetchone()
+            if row is None and not account_id:
                 row = channel_account(connection, channel_id)
         default_zoom = max(
             0, min(300, int(self.settings.video_zoom_percent if self.settings.video_zoom_percent is not None else 100)))
@@ -2029,9 +2317,17 @@ class ProcessHandler:
                     raise RuntimeError("Tài khoản TikTok của video dùng link không tồn tại")
                 return account
             media = connection.execute(
-                "SELECT channel_id FROM media_items WHERE id=?", (media_id,)).fetchone()
+                "SELECT channel_id,upload_account_id FROM media_items WHERE id=?",
+                (media_id,)).fetchone()
             if not media:
                 return None
+            if media["upload_account_id"]:
+                account = connection.execute(
+                    "SELECT * FROM tiktok_accounts WHERE id=?",
+                    (int(media["upload_account_id"]),),
+                ).fetchone()
+                if account:
+                    return account
             account = connection.execute(
                 """SELECT a.* FROM channel_route_sources s
                 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
@@ -2047,22 +2343,26 @@ class ProcessHandler:
     def _route_uploads(self, media_id: int, caption: str,
                        account_id: int | None = None, is_test: bool = False,
                        base_caption: str | None = None,
-                       title_based: bool = False) -> None:
+                       title_based: bool | None = False,
+                       artifact_id: int | None = None,
+                       total_parts: int | None = None) -> None:
         queued: list[tuple[int, int]] = []
         test_message = ""
         account = self._resolve_upload_account(media_id, account_id)
-        if account and not account_id and not bool(account["active"]):
+        if account and not is_test and not bool(account["active"]):
             # Account is paused: still process locally, but never post.
             return
         with self.db.connect() as connection:
             artifacts = connection.execute(
                 """SELECT * FROM artifacts WHERE media_item_id=? AND kind='rendered'
+                   AND (? IS NULL OR id=?)
                 ORDER BY COALESCE(segment_index,1), id""",
-                (media_id,),
+                (media_id, artifact_id, artifact_id),
             ).fetchall()
             if not account:
                 return
-            total_parts = len(artifacts)
+            if total_parts is None:
+                total_parts = len(artifacts)
             if base_caption is None:
                 base_caption, _, title_based = self._base_upload_caption(caption, account)
             for artifact in artifacts:
@@ -2109,7 +2409,7 @@ class ProcessHandler:
             base_caption, _, title_based = self._base_upload_caption(title, account)
         return self._caption_for_part(base_caption, part, total_parts, title_based)
 
-    def _base_upload_caption(self, title: str, account) -> tuple[str, bool, bool]:
+    def _base_upload_caption(self, title: str, account) -> tuple[str, bool, bool | None]:
         """Generate the caption/hashtags once, before video parts are rendered."""
         caption_text = (
             str(getattr(self.settings, "caption_text", "") or "").strip()
@@ -2119,12 +2419,52 @@ class ProcessHandler:
             str(account["caption_mode"] or "").strip().lower()
             or str(getattr(self.settings, "caption_mode", "fixed") or "fixed").strip().lower()
         )
+        if bool(account["caption_hashtags_only"]):
+            if caption_mode == "ai":
+                try:
+                    generated = self._generate_caption(title, 1, account, 1)
+                    hashtags = re.findall(r"#[^\s#]+", generated)
+                    if hashtags:
+                        # None = no part suffix; the description stays hashtags only.
+                        return " ".join(dict.fromkeys(hashtags)), True, None
+                except Exception as exc:
+                    LOGGER.exception("AI hashtag generation failed")
+                    self.db.event(
+                        None,
+                        "WARNING",
+                        f"Generate hashtag bằng AI thất bại, dùng hashtag mặc định: {exc}",
+                    )
+            hashtags = self.normalize_hashtag_caption(
+                str(account["hashtags"] or ""))
+            if not hashtags:
+                self.db.event(
+                    None,
+                    "WARNING",
+                    f"Tài khoản {account['name']} chỉ điền hashtag nhưng chưa có hashtag",
+                )
+            return hashtags, False, None
         if caption_mode == "ai":
             try:
                 generated = self._generate_caption(title, 1, account, 1)
                 if generated:
-                    lines = [(title or "").strip(), generated.strip()]
-                    return "\n".join(line for line in lines if line), True, True
+                    # AI may put hashtags first/inline; keep them on the last
+                    # line so the title/body never gets split by a hashtag.
+                    hashtags = re.findall(r"#[^\s#]+", generated)
+                    body_lines = []
+                    for line in generated.splitlines():
+                        cleaned = " ".join(
+                            re.sub(r"#[^\s#]+", " ", line).split())
+                        if cleaned:
+                            body_lines.append(cleaned)
+                    lines = [(title or "").strip(), *body_lines]
+                    if hashtags:
+                        lines.append(
+                            " ".join(dict.fromkeys(hashtags)))
+                    return (
+                        "\n".join(line for line in lines if line),
+                        True,
+                        True,
+                    )
             except Exception as exc:
                 LOGGER.exception("AI caption generation failed")
                 self.db.event(
@@ -2143,7 +2483,9 @@ class ProcessHandler:
 
     @classmethod
     def _caption_for_part(cls, caption: str, part: int, total_parts: int,
-                          title_based: bool = False) -> str:
+                          title_based: bool | None = False) -> str:
+        if title_based is None:
+            return caption
         if title_based:
             lines = caption.splitlines()
             if lines and total_parts > 1 and part > 0:
@@ -2225,12 +2567,28 @@ class TikTokBrowserOutOfMemory(RuntimeError):
 
 class UploadHandler:
     TIKTOK_UPLOAD_TIMEOUT_MS = 150_000
-    TIKTOK_UPLOAD_MAX_ATTEMPTS = 2
-    # GPM reports CDP before the profile's extensions finish loading; Proton VPN
-    # needs this blank-tab wait or TikTok loads with the raw exit IP.
-    TIKTOK_PROFILE_WARMUP_MS = 10_000
+    # First TikTok Studio load can be slow while Proton VPN/extension warms up.
+    TIKTOK_PAGE_LOAD_TIMEOUT_MS = 180_000
+    # One shot only: any TikTok page error is logged and ends the attempt.
+    TIKTOK_UPLOAD_MAX_ATTEMPTS = 1
+    # Wait increasing amounts for the Proton VPN extension to finish loading,
+    # checking the exit region after each step. Last attempt still wrong =>
+    # stop the job and close the profile.
+    TIKTOK_VPN_WAIT_STEPS = (10, 20, 30, 30, 30)
     TIKTOK_UPLOAD_URL = "https://www.tiktok.com/tiktokstudio/upload?from=creator_center&tab=video"
-    TIKTOK_CONTENT_URL = "https://www.tiktok.com/tiktokstudio/content"
+    TIKTOK_CONTENT_URL = "https://www.tiktok.com/tiktokstudio"
+    TIKTOK_UPLOAD_ENTRY_SELECTORS = (
+        'button[data-tt="Sidebar_UploadEntrance_WideButton"]',
+        # Collapsed/small window: icon-only button in the narrow sidebar.
+        'button[data-tt="Sidebar_UploadEntrance_Button"]',
+        'button[data-e2e="upload-button"]',
+        '[data-e2e="upload-button"] button',
+        'button:has-text("Cargar")',
+        'button:has-text("Tải lên")',
+        'button:has-text("Đăng tải")',
+        'button:has-text("Subir")',
+        'button:has-text("Upload")',
+    )
     TIKTOK_REGION_URLS = (
         ("https://ipwho.is/", "country_code"),
         ("https://api.country.is/", "country"),
@@ -2263,16 +2621,341 @@ class UploadHandler:
         r")",
         re.IGNORECASE,
     )
-    _account_locks: dict[int, threading.Lock] = {}
+    _account_locks: dict[int, threading.RLock] = {}
     _account_locks_guard = threading.Lock()
+    # Profiles opened by this app; only these are closed after all uploads.
+    _open_profile_ids: set[str] = set()
+    _open_profiles_guard = threading.Lock()
+    # The exit-IP check waits ~10s for the VPN. Reuse a recent pass while the
+    # same profile stays open, so later parts skip that wait.
+    TIKTOK_REGION_VERIFY_TTL_SECONDS = 300
+    _region_verified: dict[str, tuple[str, float]] = {}
+    _region_verified_guard = threading.Lock()
 
     def __init__(self, database: Database, settings: Settings):
         self.db, self.settings = database, settings
 
     @classmethod
-    def _account_lock(cls, account_id: int) -> threading.Lock:
+    def _account_lock(cls, account_id: int) -> threading.RLock:
         with cls._account_locks_guard:
-            return cls._account_locks.setdefault(int(account_id), threading.Lock())
+            return cls._account_locks.setdefault(int(account_id), threading.RLock())
+
+    @classmethod
+    def _mark_profile_open(cls, profile_id: str) -> None:
+        with cls._open_profiles_guard:
+            cls._open_profile_ids.add(profile_id)
+
+    @classmethod
+    def _mark_profile_closed(cls, profile_id: str) -> None:
+        with cls._open_profiles_guard:
+            cls._open_profile_ids.discard(profile_id)
+        with cls._region_verified_guard:
+            cls._region_verified.pop(profile_id, None)
+
+    @classmethod
+    def _mark_region_verified(cls, profile_id: str,
+                              expected_region: str) -> None:
+        profile_id = str(profile_id or "").strip()
+        if not profile_id:
+            return
+        with cls._region_verified_guard:
+            cls._region_verified[profile_id] = (
+                cls._normalize_region(expected_region), time.monotonic())
+
+    @classmethod
+    def _region_verified_recently(cls, profile_id: str,
+                                  expected_region: str) -> bool:
+        profile_id = str(profile_id or "").strip()
+        if not profile_id:
+            return False
+        with cls._region_verified_guard:
+            entry = cls._region_verified.get(profile_id)
+        if not entry:
+            return False
+        cached_region, checked_at = entry
+        return (
+            cached_region == cls._normalize_region(expected_region)
+            and time.monotonic() - checked_at
+            <= cls.TIKTOK_REGION_VERIFY_TTL_SECONDS
+        )
+
+    @staticmethod
+    def _routed_account(database: Database, channel_id: str):
+        with database.connect() as connection:
+            account = connection.execute(
+                """SELECT a.* FROM channel_route_sources s
+                   JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+                   JOIN tiktok_accounts a ON a.id=r.account_id
+                   WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
+                (channel_id,),
+            ).fetchone()
+            if not account:
+                account = connection.execute(
+                    "SELECT * FROM tiktok_accounts WHERE active=1 ORDER BY id LIMIT 1"
+                ).fetchone()
+        return account
+
+    @staticmethod
+    def _account_has_pending_uploads(database: Database, account_id: int,
+                                     job_id: int | None = None) -> bool:
+        with database.connect() as connection:
+            if connection.execute(
+                """SELECT 1 FROM jobs j
+                   JOIN upload_tasks u ON j.idempotency_key = 'upload:' || u.id
+                   WHERE u.account_id=? AND j.kind='upload'
+                     AND j.status IN ('queued','leased','retry_wait')
+                     AND j.id != COALESCE(?, -1)
+                   LIMIT 1""",
+                (account_id, job_id),
+            ).fetchone():
+                return True
+            return connection.execute(
+                """SELECT 1 FROM jobs j
+                   JOIN media_items m ON m.id=j.media_item_id
+                   JOIN channel_route_sources s ON s.channel_id=m.channel_id
+                   JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+                   WHERE r.account_id=? AND j.kind IN ('download','process')
+                     AND (m.upload_account_id IS NULL
+                          OR m.upload_account_id=r.account_id)
+                     AND j.status IN ('queued','leased','retry_wait')
+                     AND j.id != COALESCE(?, -1)
+                   LIMIT 1""",
+                (account_id, job_id),
+            ).fetchone() is not None
+
+    @classmethod
+    def prewarm_for_account(cls, database: Database, settings: Settings,
+                            account) -> None:
+        """Prewarm the profile of the account that will post the video."""
+        try:
+            if not account or not bool(account["active"]):
+                return
+            publish_enabled = (
+                settings.tiktok_publish_enabled
+                if account["publish_enabled"] is None
+                else bool(account["publish_enabled"]))
+            profile_id = str(account["gpm_profile_id"] or "").strip()
+            if not publish_enabled or not profile_id:
+                return
+            with cls._open_profiles_guard:
+                if profile_id in cls._open_profile_ids:
+                    return
+                cls._open_profile_ids.add(profile_id)
+            threading.Thread(
+                target=cls._prewarm_profile_worker,
+                args=(database, settings, int(account["id"]),
+                      str(account["name"] or ""), profile_id,
+                      str(account["region"] or "")),
+                name=f"gpm-prewarm-{profile_id}",
+                daemon=True,
+            ).start()
+        except Exception:
+            LOGGER.exception(
+                "Cannot prewarm GPM profile for account %s",
+                account["id"] if account else "?")
+
+    @classmethod
+    def _prewarm_profile_worker(cls, database: Database, settings: Settings,
+                                account_id: int, account_name: str,
+                                profile_id: str,
+                                expected_region: str = "") -> None:
+        emit = lambda message: database.event(None, "INFO", message)
+        profile_opened = False
+        try:
+            with cls._account_lock(account_id):
+                cdp_url = GpmLoginClient(
+                    settings.gpm_api_url,
+                    reclaim_profile_in_use=settings.gpm_reclaim_profile_in_use,
+                    event_callback=emit,
+                ).start_profile(profile_id)
+                profile_opened = True
+                cls._mark_profile_open(profile_id)
+                database.event(
+                    None, "INFO",
+                    f"GPM: đã mở profile {profile_id} ({account_name}) "
+                    "cho video mới, đang kiểm tra IP và mở sẵn TikTok Studio")
+                cls._preload_tiktok_studio(cdp_url, expected_region, emit)
+                cls._mark_region_verified(profile_id, expected_region)
+        except Exception as exc:
+            database.event(
+                None, "WARNING",
+                f"GPM: không mở trước được profile {profile_id} "
+                f"({account_name}) hoặc chưa mở sẵn được TikTok Studio: {exc}")
+            if profile_opened:
+                cls._stop_profile_if_idle(
+                    database, settings, profile_id, account_id, force=True,
+                    reason="không mở sẵn được TikTok Studio")
+            else:
+                cls._mark_profile_closed(profile_id)
+            return
+        database.event(
+            None, "INFO",
+            f"GPM: profile {profile_id} ({account_name}) đã sẵn sàng với "
+            "trang TikTok Studio đã tải xong")
+        if not cls._account_has_pending_uploads(database, account_id):
+            cls._stop_profile_if_idle(
+                database, settings, profile_id, account_id)
+
+    @staticmethod
+    def _preload_tiktok_studio(cdp_url: str, expected_region: str = "",
+                               emit: Callable[[str], None] | None = None) -> None:
+        """Check the exit IP, then load the TikTok Studio content tab."""
+        emit = emit or (lambda _message: None)
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:
+            raise RuntimeError("Thiếu dependency Playwright") from exc
+        normalized_cdp_url = (
+            GpmLoginClient._normalize_cdp_url(cdp_url) or cdp_url)
+        with sync_playwright() as playwright:
+            browser = UploadHandler._connect_over_cdp_with_retry(
+                playwright, normalized_cdp_url)
+            if not browser.contexts:
+                raise RuntimeError("Browser CDP không có context")
+            context = browser.contexts[0]
+            UploadHandler._check_tiktok_region(
+                context, expected_region, log=emit)
+            page = UploadHandler._find_tiktok_content_page(context)
+            if page is None:
+                page = context.new_page()
+                page.goto(
+                    UploadHandler.TIKTOK_CONTENT_URL,
+                    wait_until="domcontentloaded",
+                    timeout=UploadHandler.TIKTOK_PAGE_LOAD_TIMEOUT_MS)
+                emit("TikTok: đã mở sẵn trang nội dung TikTok Studio")
+            UploadHandler._wait_for_tiktok_content_ready(
+                page, timeout=UploadHandler.TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+                log=emit)
+
+    @classmethod
+    def _stop_profile_if_idle(cls, database: Database, settings: Settings,
+                              profile_id: str, account_id: int,
+                              job_id: int | None = None,
+                              force: bool = False,
+                              reason: str = "") -> None:
+        profile_id = str(profile_id or "").strip()
+        if not profile_id:
+            return
+        with cls._open_profiles_guard:
+            if profile_id not in cls._open_profile_ids:
+                return
+        # Serialize with profile opening/upload jobs for the same account.
+        with cls._account_lock(account_id):
+            if not force and cls._account_has_pending_uploads(
+                    database, account_id, job_id):
+                return
+            try:
+                GpmLoginClient(
+                    settings.gpm_api_url,
+                    reclaim_profile_in_use=settings.gpm_reclaim_profile_in_use,
+                ).stop_profile(profile_id)
+            except Exception as exc:
+                database.event(
+                    job_id, "WARNING",
+                    f"GPM: không đóng được profile {profile_id}: {exc}")
+                return
+        cls._mark_profile_closed(profile_id)
+        database.event(
+            job_id, "INFO",
+            f"GPM: đã đóng profile {profile_id} vì "
+            + (reason or "không còn video chờ đăng"))
+
+    @classmethod
+    def close_all_profiles(cls, database: Database, settings: Settings) -> None:
+        """Close every profile this app opened; used when the app stops."""
+        with cls._open_profiles_guard:
+            profile_ids = list(cls._open_profile_ids)
+        for profile_id in profile_ids:
+            with database.connect() as connection:
+                account = connection.execute(
+                    "SELECT id FROM tiktok_accounts WHERE gpm_profile_id=? LIMIT 1",
+                    (profile_id,),
+                ).fetchone()
+            if not account:
+                cls._mark_profile_closed(profile_id)
+                continue
+            try:
+                with cls._account_lock(int(account["id"])):
+                    GpmLoginClient(
+                        settings.gpm_api_url,
+                        reclaim_profile_in_use=settings.gpm_reclaim_profile_in_use,
+                    ).stop_profile(profile_id)
+            except Exception as exc:
+                database.event(
+                    None, "WARNING",
+                    f"GPM: không đóng được profile {profile_id} khi dừng app: {exc}")
+                continue
+            cls._mark_profile_closed(profile_id)
+            database.event(
+                None, "INFO",
+                f"GPM: đã đóng profile {profile_id} khi dừng app")
+
+    @classmethod
+    def close_idle_profile_for_channel(cls, database: Database, settings: Settings,
+                                       channel_id: str,
+                                       job_id: int | None = None,
+                                       force: bool = False) -> None:
+        try:
+            account = cls._routed_account(database, channel_id)
+            if not account:
+                return
+            cls._stop_profile_if_idle(
+                database, settings, str(account["gpm_profile_id"] or ""),
+                int(account["id"]), job_id, force=force)
+        except Exception:
+            LOGGER.exception(
+                "Cannot close idle GPM profile for channel %s", channel_id)
+
+    @classmethod
+    def close_idle_profile_for_job(cls, database: Database, settings: Settings,
+                                   job, force: bool = False) -> None:
+        """Close an app-opened profile once the job ends (done or failed) and
+        nothing else for the account is waiting."""
+        try:
+            with cls._open_profiles_guard:
+                if not cls._open_profile_ids:
+                    return
+            job_id = job["id"] if "id" in job.keys() else None
+            if job["kind"] == "upload":
+                try:
+                    payload = json.loads(job["payload"] or "{}")
+                except Exception:
+                    payload = {}
+                with database.connect() as connection:
+                    account = connection.execute(
+                        """SELECT a.* FROM upload_tasks u
+                           JOIN tiktok_accounts a ON a.id=u.account_id
+                           WHERE u.id=?""",
+                        (payload.get("task_id"),),
+                    ).fetchone()
+                if account:
+                    cls._stop_profile_if_idle(
+                        database, settings,
+                        str(account["gpm_profile_id"] or ""),
+                        int(account["id"]), job_id, force=force)
+                    return
+            with database.connect() as connection:
+                media = connection.execute(
+                    "SELECT channel_id,upload_account_id FROM media_items WHERE id=?",
+                    (job["media_item_id"],),
+                ).fetchone()
+                account = (
+                    connection.execute(
+                        "SELECT * FROM tiktok_accounts WHERE id=?",
+                        (int(media["upload_account_id"]),)).fetchone()
+                    if media and media["upload_account_id"] else None)
+            if account:
+                cls._stop_profile_if_idle(
+                    database, settings,
+                    str(account["gpm_profile_id"] or ""),
+                    int(account["id"]), job_id, force=force)
+                return
+            if media:
+                cls.close_idle_profile_for_channel(
+                    database, settings, media["channel_id"], job_id,
+                    force=force)
+        except Exception:
+            LOGGER.exception("Cannot close idle GPM profile after job")
 
     def manual_upload_file(
         self,
@@ -2283,16 +2966,38 @@ class UploadHandler:
         gpm_profile_id: str = "",
         account_id: int | None = None,
         job_id: int | None = None,
+        publish: bool = True,
+        title: str = "",
+        hashtags: str = "",
     ) -> None:
         lock = self._account_lock(account_id) if account_id else None
         if lock:
             lock.acquire()
         try:
             self._manual_upload_locked(
-                path, caption, mode, endpoint, gpm_profile_id, account_id, job_id)
+                path, caption, mode, endpoint, gpm_profile_id, account_id,
+                job_id, publish, title, hashtags)
         finally:
             if lock:
                 lock.release()
+
+    @classmethod
+    def _manual_caption(cls, title: str, hashtags: str) -> str:
+        """Title on the first line, every hashtag on the last line.
+
+        Hashtags pasted into the title are moved out so they never split it.
+        """
+        title_line = (title or "").strip()
+        title_tags = re.findall(r"#[^\s#]+", title_line)
+        title_line = " ".join(
+            re.sub(r"#[^\s#]+", " ", title_line).split())
+        tags = " ".join(
+            part for part in (
+                " ".join(title_tags),
+                cls.normalize_manual_caption(hashtags))
+            if part)
+        return "\n".join(
+            part for part in (title_line, tags) if part)
 
     def _manual_upload_locked(
         self,
@@ -2303,6 +3008,9 @@ class UploadHandler:
         gpm_profile_id: str,
         account_id: int | None,
         job_id: int | None,
+        publish: bool = True,
+        title: str = "",
+        hashtags: str = "",
     ) -> None:
         """Run the real TikTok upload flow for a user-selected local file.
 
@@ -2313,34 +3021,62 @@ class UploadHandler:
         """
         path = Path(path)
         today = local_today()
-        caption = self.normalize_manual_caption(caption)
-        self.db.event(job_id, "INFO",
-                      f"TikTok manual upload: bắt đầu file {path}")
-        cdp_url = self._start_gpm_profile(
-            gpm_profile_id, account_id or 0, job_id)
-        expected_region = ""
-        if account_id:
-            with self.db.connect() as connection:
-                account = connection.execute(
-                    "SELECT region FROM tiktok_accounts WHERE id=?", (account_id,)
-                ).fetchone()
-            if account:
-                expected_region = str(account["region"] or "")
-        self._playwright_upload(
-            path,
-            caption,
-            cdp_url,
-            log=lambda message: self.db.event(job_id, "INFO", message),
-            expected_region=expected_region,
-            warn=lambda message: self.db.event(job_id, "WARNING", message),
-        )
-        if account_id:
+        if title.strip() or hashtags.strip():
+            caption = self._manual_caption(title, hashtags)
+        else:
+            caption = self.normalize_manual_caption(caption)
+        self.db.event(
+            job_id, "INFO",
+            f"TikTok manual upload caption:\n{caption}")
+        self.db.event(
+            job_id, "INFO",
+            f"TikTok manual upload: bắt đầu file {path} | "
+            + ("đăng thật" if publish else
+               "chế độ TEST, sẽ dừng trước bước bấm đăng"))
+        cdp_url = ""
+        try:
+            cdp_url = self._start_gpm_profile(
+                gpm_profile_id, account_id or 0, job_id)
+            expected_region = ""
+            if account_id:
+                with self.db.connect() as connection:
+                    account = connection.execute(
+                        "SELECT region FROM tiktok_accounts WHERE id=?", (account_id,)
+                    ).fetchone()
+                if account:
+                    expected_region = str(account["region"] or "")
+            self._playwright_upload(
+                path,
+                caption,
+                cdp_url,
+                log=lambda message: self.db.event(job_id, "INFO", message),
+                expected_region=expected_region,
+                publish=publish,
+                warn=lambda message: self.db.event(job_id, "WARNING", message),
+                profile_id=gpm_profile_id,
+            )
+        except Exception as exc:
+            # Toast is transient; keep the full reason in the Log tab too.
+            self.db.event(
+                job_id, "ERROR", f"TikTok manual upload lỗi: {exc}")
+            LOGGER.exception("TikTok manual upload failed for %s", path)
+            raise
+        finally:
+            # One-off test/upload: do not leave the profile open whether it
+            # posted, stopped before Post, or failed.
+            self._stop_profile_if_idle(
+                self.db, self.settings, gpm_profile_id, account_id or 0,
+                job_id, force=True)
+        if account_id and publish:
             with self.db.connect() as connection:
                 connection.execute(
                     "UPDATE tiktok_accounts SET posts_today=posts_today+1,counter_date=?,status='idle' WHERE id=?",
                     (today, account_id),
                 )
-        self.db.event(job_id, "INFO", "TikTok manual upload: hoàn tất")
+        self.db.event(
+            job_id, "INFO",
+            "TikTok manual upload: hoàn tất"
+            + ("" if publish else " (TEST, không bấm đăng)"))
 
     @staticmethod
     def normalize_manual_caption(value: str) -> str:
@@ -2363,6 +3099,17 @@ class UploadHandler:
                 job["id"] if "id" in job.keys() else None, "INFO",
                 "Task đã được đánh dấu đã đăng thủ công; bỏ qua đăng tự động")
             return
+        if task["status"] == "cancelled":
+            self.db.event(
+                job["id"] if "id" in job.keys() else None, "INFO",
+                "Video đã bị hủy đăng trong Hàng đợi; bỏ qua upload")
+            return
+        if task["status"] == "posting":
+            # Post was already clicked once: treat it as posted, never upload
+            # the same task again.
+            self._finish_posting_task(
+                task, job["id"] if "id" in job.keys() else None)
+            return
         if bool(task["is_test"]):
             with self.db.connect() as connection:
                 connection.execute(
@@ -2383,6 +3130,45 @@ class UploadHandler:
         finally:
             if lock:
                 lock.release()
+
+    def _finish_posting_task(self, task, job_id: int | None = None) -> None:
+        """A previous run clicked Post: count it as posted, never upload again."""
+        today = local_today()
+        now = utc_now()
+        with self.db.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE upload_tasks SET status='completed',posted_at=?
+                   WHERE id=? AND status='posting'""",
+                (now, task["id"]))
+            if cursor.rowcount == 0:
+                return
+            connection.execute(
+                """UPDATE tiktok_accounts SET
+                     posts_today=CASE WHEN counter_date=? THEN posts_today+1 ELSE 1 END,
+                     counter_date=?,status='idle' WHERE id=?""",
+                (today, today, task["account_id"]))
+            connection.execute(
+                "UPDATE media_items SET status='uploaded',updated_at=? WHERE id=?",
+                (now, task["media_item_id"]))
+        self.db.event(
+            job_id, "WARNING",
+            "Video đã bấm Post ở lần chạy trước; coi như đăng thành công và "
+            "không upload lại")
+
+    def finish_posting_tasks(self) -> int:
+        """Apply "Post was clicked = posted" to tasks left over from a crash."""
+        with self.db.connect() as connection:
+            tasks = connection.execute(
+                "SELECT * FROM upload_tasks WHERE status='posting' AND is_test=0"
+            ).fetchall()
+        for task in tasks:
+            self._finish_posting_task(task)
+        if tasks:
+            self.db.event(
+                None, "INFO",
+                f"Đã chốt {len(tasks)} video đã bấm Post là đã đăng "
+                "(không đăng lại)")
+        return len(tasks)
 
     def _run_locked(self, task, job) -> None:
         today = local_today()
@@ -2405,6 +3191,28 @@ class UploadHandler:
         job_id = job["id"] if "id" in job.keys() else None
         cdp_url = self._start_gpm_profile(
             task["gpm_profile_id"], task["account_id"], job_id)
+
+        def mark_posting() -> None:
+            # Persist the click before it happens: a retry must never upload
+            # the same task again. Only a task still waiting may be posted, so
+            # a cancel/mark-posted made mid-run stops the flow before the click.
+            with self.db.connect() as connection:
+                row = connection.execute(
+                    "SELECT status FROM upload_tasks WHERE id=?", (task["id"],)
+                ).fetchone()
+                if not row or row["status"] == "cancelled":
+                    # User cancelled mid-run: stop quietly, don't halt the
+                    # session or retry this task.
+                    raise JobKilled("Đã hủy đăng; dừng trước khi bấm Post")
+                cursor = connection.execute(
+                    "UPDATE upload_tasks SET status='posting' "
+                    "WHERE id=? AND status='pending'",
+                    (task["id"],))
+                if cursor.rowcount == 0:
+                    raise ManualAction(
+                        "Video không còn ở trạng thái Chờ đăng (đã đánh dấu "
+                        "đã đăng); dừng trước khi bấm Post")
+
         self._playwright_upload(
             Path(task["path"]),
             task["caption"],
@@ -2413,6 +3221,8 @@ class UploadHandler:
             expected_region=str(task["region"] or ""),
             check_existing=True,
             warn=lambda message: self.db.event(job_id, "WARNING", message),
+            on_post_click=mark_posting,
+            profile_id=str(task["gpm_profile_id"] or ""),
         )
         with self.db.connect() as connection:
             connection.execute(
@@ -2421,13 +3231,25 @@ class UploadHandler:
                 "UPDATE tiktok_accounts SET posts_today=posts_today+1,counter_date=?,status='idle' WHERE id=?", (today, task["account_id"]))
             connection.execute(
                 "UPDATE media_items SET status='uploaded',updated_at=? WHERE id=?", (utc_now(), task["media_item_id"]))
+        self._stop_profile_if_idle(
+            self.db, self.settings, str(task["gpm_profile_id"] or ""),
+            int(task["account_id"]), job_id)
 
     def _start_gpm_profile(self, profile_id: str, account_id: int, job_id: int | None = None) -> str:
         if not profile_id:
             raise ManualAction(
                 "Chế độ GPM cần GPM Profile ID cho kênh TikTok này")
+        with self._open_profiles_guard:
+            already_open = profile_id in self._open_profile_ids
+        if not already_open:
+            # A fresh profile start invalidates any earlier exit-IP pass.
+            with self._region_verified_guard:
+                self._region_verified.pop(profile_id, None)
         try:
-            self.db.event(job_id, "INFO", f"GPM: đang mở profile {profile_id}")
+            self.db.event(
+                job_id, "INFO",
+                f"GPM: dùng lại profile đang mở {profile_id}"
+                if already_open else f"GPM: đang mở profile {profile_id}")
             if self.settings.gpm_reclaim_profile_in_use:
                 self.db.event(
                     job_id, "INFO", "GPM: nếu profile đang mở nhưng không lấy được CDP, app sẽ đóng profile và mở lại")
@@ -2442,6 +3264,7 @@ class UploadHandler:
         except Exception as exc:
             raise ManualAction(
                 f"Không mở được GPM profile {profile_id}: {exc}") from exc
+        self._mark_profile_open(profile_id)
         with self.db.connect() as connection:
             connection.execute(
                 "UPDATE tiktok_accounts SET endpoint=?,status='uploading' WHERE id=?",
@@ -2456,7 +3279,10 @@ class UploadHandler:
                            log: Callable[[str], None] | None = None,
                            expected_region: str = "",
                            check_existing: bool = False,
-                           warn: Callable[[str], None] | None = None) -> None:
+                           warn: Callable[[str], None] | None = None,
+                           publish: bool = True,
+                           on_post_click: Callable[[], None] | None = None,
+                           profile_id: str = "") -> None:
         if not cdp_url:
             raise ManualAction(
                 "Chưa cấu hình CDP URL hoặc GPM profile cho TikTok")
@@ -2480,25 +3306,45 @@ class UploadHandler:
             if not browser.contexts:
                 raise ManualAction("Browser CDP không có context")
             context = browser.contexts[0]
-            UploadHandler._warm_up_tiktok_profile(context, log=emit)
-            UploadHandler._check_tiktok_region(
-                context, expected_region, log=emit)
-            last_oom_error: TikTokBrowserOutOfMemory | None = None
+            if UploadHandler._region_verified_recently(
+                    profile_id, expected_region):
+                emit(
+                    "TikTok: region exit IP vừa kiểm tra khi mở profile, "
+                    "bỏ qua chờ VPN")
+            else:
+                UploadHandler._check_tiktok_region(
+                    context, expected_region, log=emit)
+                UploadHandler._mark_region_verified(profile_id, expected_region)
+            post_clicked = False
             for attempt in range(1, UploadHandler.TIKTOK_UPLOAD_MAX_ATTEMPTS + 1):
                 UploadHandler._close_stale_tiktok_upload_pages(context, log=emit)
+                page = UploadHandler._find_tiktok_content_page(context)
+                if page is not None:
+                    emit("TikTok: dùng lại tab nội dung đang mở cho phần tiếp theo")
+                else:
+                    page = context.new_page()
+                    emit("TikTok: đã mở tab upload mới để tránh giữ preview video cũ trong bộ nhớ")
+                # Check duplicates on the same tab so we don't open, close,
+                # then immediately reopen the content page.
                 if check_existing and UploadHandler._recent_post_matches_caption(
-                        context, caption, log=emit, warn=emit_warning):
+                        context, caption, log=emit, warn=emit_warning, page=page):
                     emit("TikTok: video đã có trên trang nội dung TikTok, bỏ qua đăng trùng")
                     return
-                page = context.new_page()
                 crash_state = UploadHandler._attach_tiktok_crash_monitor(page, log=emit)
-                emit("TikTok: đã mở tab upload mới để tránh giữ preview video cũ trong bộ nhớ")
+                keep_page = False
                 try:
-                    emit("TikTok: đang mở trang upload")
-                    page.goto(UploadHandler.TIKTOK_UPLOAD_URL,
-                              wait_until="domcontentloaded")
+                    emit("TikTok: đang mở trang nội dung TikTok")
+                    UploadHandler._open_tiktok_upload_page_from_content(
+                        page,
+                        timeout=UploadHandler.TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+                        log=emit,
+                        crash_state=crash_state,
+                    )
                     UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
-                    emit("TikTok: đã mở trang upload")
+                    emit("TikTok: đã bấm nút upload trên trang nội dung")
+                    UploadHandler._wait_for_tiktok_upload_page_ready(
+                        page, timeout=UploadHandler.TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+                        log=emit, crash_state=crash_state)
                     try:
                         UploadHandler._select_tiktok_upload_file(
                             page, path, timeout=upload_timeout, log=emit, crash_state=crash_state)
@@ -2507,6 +3353,9 @@ class UploadHandler:
                     except Exception as exc:
                         if UploadHandler._is_tiktok_browser_oom_error(exc) or UploadHandler._page_has_tiktok_browser_oom(page, crash_state):
                             raise TikTokBrowserOutOfMemory(str(exc)) from exc
+                        if "set file thất bại" in str(exc):
+                            # Input was found; the generic "not found" hint is wrong.
+                            raise
                         diagnostic = UploadHandler._diagnose_tiktok_upload_page(page)
                         raise RuntimeError(f"{exc}\n{diagnostic}") from exc
                     UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
@@ -2525,6 +3374,14 @@ class UploadHandler:
                     if not UploadHandler._is_tiktok_post_button_ready(post, timeout=10_000):
                         raise RuntimeError("TikTok: nút Đăng chưa sẵn sàng sau khi video xử lý xong")
                     UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+                    if not publish:
+                        emit(
+                            "TikTok: TEST — video đã xử lý xong, nút Đăng đã active; "
+                            "dừng trước bước bấm đăng theo yêu cầu")
+                        return
+                    if on_post_click:
+                        on_post_click()
+                    post_clicked = True
                     emit("TikTok: đang bấm Post")
                     UploadHandler._human_click(page, post)
                     UploadHandler._wait_for_tiktok_publish_result(
@@ -2538,20 +3395,92 @@ class UploadHandler:
                         crash_state=crash_state,
                     )
                     emit("TikTok: đăng video hoàn tất")
+                    # Keep the content tab so the next part reuses it; any
+                    # other URL is released to free the upload preview.
+                    keep_page = UploadHandler._is_tiktok_content_page(page)
                     return
                 except TikTokBrowserOutOfMemory as exc:
-                    last_oom_error = exc
-                    emit(f"TikTok: phát hiện Chrome/TikTok upload bị out of memory/crash ở lần {attempt}")
-                    if attempt >= UploadHandler.TIKTOK_UPLOAD_MAX_ATTEMPTS:
-                        raise RuntimeError(
-                            "TikTok upload bị out of memory/crash sau khi đã reload tab upload. "
-                            "App đã đóng tab lỗi; hãy thử lại job hoặc giảm dung lượng/thời lượng video."
-                        ) from exc
-                    emit("TikTok: đang đóng tab lỗi và reload luồng upload mới")
+                    if post_clicked:
+                        # Post was clicked: count it as posted instead of
+                        # uploading the same video twice.
+                        emit_warning(
+                            "TikTok: tab upload crash/OOM sau khi đã bấm Post; "
+                            f"coi như đăng thành công, không upload lại: {exc}")
+                        return
+                    emit(f"TikTok: Chrome/TikTok upload bị out of memory/crash: {exc}")
+                    UploadHandler._close_all_tiktok_pages(context, log=emit)
+                    raise RuntimeError(
+                        "TikTok upload bị out of memory/crash; app không tự thử "
+                        f"lại. Lỗi gốc: {exc}. Hãy thử lại job hoặc giảm dung "
+                        "lượng/thời lượng video.") from exc
                 finally:
-                    UploadHandler._release_tiktok_upload_page(page, log=emit)
-            if last_oom_error:
-                raise last_oom_error
+                    if not keep_page:
+                        UploadHandler._release_tiktok_upload_page(page, log=emit)
+
+    @staticmethod
+    def _open_tiktok_upload_page_from_content(
+            page, timeout: int = TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+            log: Callable[[str], None] | None = None,
+            crash_state: dict | None = None) -> None:
+        """Open TikTok content page, then click its upload button.
+
+        TikTok Studio now redirects to the content list after posting, so the
+        upload form is entered the same way a user does it.
+        """
+        emit = log or (lambda _message: None)
+        if UploadHandler._is_tiktok_content_page(page):
+            emit("TikTok: dùng lại trang nội dung đang mở, không tải lại")
+        else:
+            page.goto(UploadHandler.TIKTOK_CONTENT_URL,
+                      wait_until="domcontentloaded",
+                      timeout=UploadHandler.TIKTOK_PAGE_LOAD_TIMEOUT_MS)
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            emit("TikTok: đã mở trang nội dung")
+        UploadHandler._wait_for_tiktok_content_ready(
+            page, timeout, log=emit, crash_state=crash_state)
+        emit("TikTok: trang nội dung đã load xong, đang tìm nút upload")
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            for selector in UploadHandler.TIKTOK_UPLOAD_ENTRY_SELECTORS:
+                try:
+                    button = page.locator(selector).first
+                except Exception:
+                    continue
+                if UploadHandler._is_tiktok_post_button_ready(
+                        button, timeout=300):
+                    UploadHandler._human_click(page, button)
+                    return
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        raise RuntimeError(
+            "TikTok: không thấy nút upload trên trang nội dung TikTok "
+            f"sau {timeout / 1000:g}s")
+
+    @staticmethod
+    def _wait_for_tiktok_content_ready(
+            page, timeout: int = TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+            log: Callable[[str], None] | None = None,
+            crash_state: dict | None = None) -> None:
+        """Wait for the content page's load event before touching its buttons."""
+        emit = log or (lambda _message: None)
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            try:
+                if page.evaluate("document.readyState") == "complete":
+                    return
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        raise RuntimeError(
+            "TikTok: trang nội dung chưa tải xong (document.readyState != "
+            f"complete) sau {timeout / 1000:g}s")
 
     @staticmethod
     def _is_tiktok_upload_page(page) -> bool:
@@ -2562,20 +3491,108 @@ class UploadHandler:
         return "tiktok.com/upload" in url or "tiktok.com/tiktokstudio/upload" in url or "/tiktokstudio/upload" in url
 
     @staticmethod
-    def _warm_up_tiktok_profile(context, log: Callable[[str], None] | None = None) -> None:
-        """Open a blank tab first so Chrome can finish loading the GPM profile's
-        extensions (Proton VPN) before any TikTok page is requested."""
-        emit = log or (lambda _message: None)
-        emit("TikTok: mở tab trống, chờ Chrome nạp extension Proton VPN")
-        page = context.new_page()
+    def _is_tiktok_content_page(page) -> bool:
         try:
-            page.wait_for_timeout(UploadHandler.TIKTOK_PROFILE_WARMUP_MS)
-        finally:
+            url = str(page.url or "")
+        except Exception:
+            return False
+        return "/tiktokstudio" in url and "/tiktokstudio/upload" not in url
+
+    @staticmethod
+    def _find_tiktok_content_page(context):
+        """Return the open content tab so the next part need not reload it."""
+        for page in reversed(list(getattr(context, "pages", []) or [])):
             try:
-                page.close()
+                if page.is_closed():
+                    continue
+            except Exception:
+                continue
+            if UploadHandler._is_tiktok_content_page(page):
+                return page
+        return None
+
+    @staticmethod
+    def _wait_for_tiktok_upload_page_ready(
+            page, timeout: int = TIKTOK_PAGE_LOAD_TIMEOUT_MS,
+            log: Callable[[str], None] | None = None,
+            crash_state: dict | None = None) -> None:
+        """Wait for document load and the upload form before touching file input."""
+        emit = log or (lambda _message: None)
+        emit(f"TikTok: chờ trang upload tải xong (tối đa {timeout / 1000:g}s)")
+        deadline = time.monotonic() + timeout / 1000
+        loaded = False
+        while time.monotonic() < deadline:
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            try:
+                if str(page.evaluate("document.readyState")) == "complete":
+                    loaded = True
+                    break
             except Exception:
                 pass
-        emit("TikTok: đã chờ extension, bắt đầu mở trang TikTok")
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        if not loaded:
+            raise RuntimeError(
+                f"TikTok: hết {timeout / 1000:g}s trang upload chưa tải xong "
+                "(document.readyState != complete)")
+        button_selectors = (
+            'button[data-e2e="select_video_button"]',
+            '[data-e2e="select_video_container"] button',
+            'button[aria-label="Select video"]',
+            'button[aria-label="Seleccionar vídeos"]',
+            'button[aria-label="Chọn video"]',
+            'button:has-text("Select video")',
+            'button:has-text("Seleccionar vídeos")',
+            'button:has-text("Chọn video")',
+            'button:has-text("Tải video lên")',
+        )
+        input_selectors = (
+            'input[type="file"][accept*="video"]',
+            'input[accept*="video"]',
+            'input[type="file"]',
+        )
+        while time.monotonic() < deadline:
+            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
+            for selector in button_selectors:
+                try:
+                    button = page.locator(selector).first
+                except Exception:
+                    continue
+                if UploadHandler._is_tiktok_post_button_ready(
+                        button, timeout=300):
+                    emit(
+                        "TikTok: đã thấy nút chọn video sẵn sàng "
+                        "(aria-disabled=false, data-loading=false), "
+                        "bắt đầu tìm input file")
+                    return
+            for selector in input_selectors:
+                try:
+                    page.locator(selector).first.wait_for(
+                        state="attached", timeout=300)
+                    emit("TikTok: đã thấy input file, bắt đầu chọn file")
+                    return
+                except Exception:
+                    continue
+            for frame_selector in (
+                    "iframe", 'iframe[src*="creator"]',
+                    'iframe[src*="upload"]', 'iframe[src*="studio"]'):
+                try:
+                    frame = page.frame_locator(frame_selector).first
+                    frame.locator('input[type="file"]').first.wait_for(
+                        state="attached", timeout=300)
+                    emit("TikTok: đã thấy input file trong iframe, bắt đầu chọn file")
+                    return
+                except Exception:
+                    continue
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        raise RuntimeError(
+            f"TikTok: hết {timeout / 1000:g}s trang upload chưa hiện nút chọn "
+            "video sẵn sàng hoặc input file")
 
     @staticmethod
     def _close_stale_tiktok_upload_pages(context, log: Callable[[str], None] | None = None) -> int:
@@ -2591,6 +3608,24 @@ class UploadHandler:
                 continue
         if closed:
             emit(f"TikTok: đã dọn {closed} tab upload cũ để tránh lỗi out of memory")
+        return closed
+
+    @staticmethod
+    def _close_all_tiktok_pages(context, log: Callable[[str], None] | None = None) -> int:
+        """Close every TikTok tab before retrying, freeing the video preview memory."""
+        emit = log or (lambda _message: None)
+        closed = 0
+        for page in list(getattr(context, "pages", []) or []):
+            try:
+                url = str(page.url or "")
+            except Exception:
+                url = ""
+            if "tiktok.com" not in url:
+                continue
+            UploadHandler._release_tiktok_upload_page(page)
+            closed += 1
+        if closed:
+            emit(f"TikTok: đã đóng {closed} tab TikTok để giải phóng bộ nhớ")
         return closed
 
     @staticmethod
@@ -2679,7 +3714,9 @@ class UploadHandler:
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(1)
-        raise last_error or RuntimeError(f"Không kết nối được CDP {cdp_url}")
+        raise RuntimeError(
+            f"TikTok: hết {timeout / 1000:g}s không kết nối được CDP "
+            f"{cdp_url}: {last_error}") from last_error
 
     @staticmethod
     def _human_click(page, locator, timeout: int = 10_000) -> None:
@@ -2711,13 +3748,25 @@ class UploadHandler:
             locator.click()
 
     @staticmethod
-    def _type_caption_text(editor, text: str) -> None:
-        lines = (text or "").split("\n")
-        for index, line in enumerate(lines):
-            if line:
-                editor.type(line, delay=25)
-            if index < len(lines) - 1:
-                editor.press("Enter")
+    def _move_caption_caret_to_end(editor) -> None:
+        """Hashtag suggestion clicks can move Draft.js caret; force it to the end."""
+        try:
+            # Real key event so Draft.js updates its EditorState selection.
+            editor.press("Control+End")
+        except Exception:
+            pass
+        evaluate = getattr(editor, "evaluate", None)
+        if not evaluate:
+            return
+        try:
+            evaluate(
+                "el => { el.focus();"
+                " const r = document.createRange();"
+                " r.selectNodeContents(el); r.collapse(false);"
+                " const s = window.getSelection();"
+                " s.removeAllRanges(); s.addRange(r); }")
+        except Exception:
+            pass
 
     @staticmethod
     def _fill_tiktok_caption(page, editor, caption: str, log: Callable[[str], None] | None = None) -> None:
@@ -2729,56 +3778,129 @@ class UploadHandler:
             emit("TikTok: không có nội dung caption để nhập")
             return
         pattern = re.compile(r"#[^\s#]+")
-        position = 0
-        text_announced = False
-        for match in pattern.finditer(caption):
-            literal = caption[position:match.start()]
-            if literal:
-                UploadHandler._type_caption_text(editor, literal)
-                if literal.strip() and not text_announced:
-                    emit("TikTok: đã nhập nội dung caption")
-                    text_announced = True
-            tag = match.group(0)
-            emit(f"TikTok: đang nhập hashtag {tag}")
-            editor.type(tag, delay=35)
-            if UploadHandler._select_first_hashtag_suggestion(page):
-                emit(f"TikTok: đã chọn hashtag {tag}")
-            else:
-                emit(
-                    f"TikTok: đã nhập hashtag {tag} nhưng không thấy popup gợi ý")
-            position = match.end()
-        tail = caption[position:]
-        if tail:
-            UploadHandler._type_caption_text(editor, tail)
-            if tail.strip() and not text_announced:
-                emit("TikTok: đã nhập nội dung caption")
-
-    @staticmethod
-    def _select_first_hashtag_suggestion(page, timeout: int = 5_000) -> bool:
-        candidates = []
-        for selector in (
-            '.mention-list-popover [role="option"].focused',
-            '.mention-list-popover [role="option"]',
-            '.hashtag-suggestion-item.focused',
-            '.hashtag-suggestion-item',
-            'xpath=//div[contains(@class,"mention-list-popover")]//*[@role="option"][1]',
-        ):
-            try:
-                candidates.append(page.locator(selector).first)
-            except Exception:
-                pass
-        for candidate in candidates:
-            try:
-                candidate.wait_for(state="visible", timeout=timeout)
-                UploadHandler._human_click(page, candidate, timeout=timeout)
-                return True
-            except Exception:
-                continue
+        lines = caption.split("\n")
+        for line_index, line in enumerate(lines):
+            position = 0
+            for match in pattern.finditer(line):
+                literal = line[position:match.start()]
+                if literal:
+                    UploadHandler._move_caption_caret_to_end(editor)
+                    page.keyboard.insert_text(literal)
+                tag = match.group(0)
+                UploadHandler._move_caption_caret_to_end(editor)
+                emit(f"TikTok: đang nhập hashtag {tag}")
+                # Insert the whole hashtag at once, then take its suggestion.
+                page.keyboard.insert_text(tag)
+                selected = UploadHandler._select_hashtag_suggestion(page, tag)
+                if not selected:
+                    # Pure text insertion can skip TikTok's mention trigger.
+                    # Retype with a real '#' key press, then insert the rest
+                    # as one chunk (still no per-character typing).
+                    for _ in range(len(tag)):
+                        editor.press("Backspace")
+                    UploadHandler._move_caption_caret_to_end(editor)
+                    editor.type("#", delay=0)
+                    page.keyboard.insert_text(tag[1:])
+                    selected = UploadHandler._select_hashtag_suggestion(
+                        page, tag)
+                if selected:
+                    emit(f"TikTok: đã chọn hashtag {tag}")
+                else:
+                    emit(
+                        f"TikTok: không thấy gợi ý khớp {tag}; giữ text đã nhập")
+                UploadHandler._move_caption_caret_to_end(editor)
+                position = match.end()
+            tail = line[position:]
+            if tail:
+                UploadHandler._move_caption_caret_to_end(editor)
+                page.keyboard.insert_text(tail)
+            if line_index < len(lines) - 1:
+                UploadHandler._move_caption_caret_to_end(editor)
+                editor.press("Enter")
         try:
-            page.keyboard.press("Enter")
+            editor.press("Escape")
         except Exception:
             pass
+        emit("TikTok: đã nhập caption và hashtag")
+        UploadHandler._verify_tiktok_caption(editor, caption)
+
+    @staticmethod
+    def _select_hashtag_suggestion(page, tag: str,
+                                   timeout: int = 5_000) -> bool:
+        """Click the suggestion whose hashtag text matches tag exactly.
+
+        The popup renders asynchronously after the text lands, so poll until
+        an option appears instead of checking one instant and missing it.
+        """
+        wanted = tag.lstrip("#").casefold()
+        selectors = (
+            '.mention-list-popover [role="option"]',
+            '.hashtag-suggestion-item',
+            'xpath=//div[contains(@class,"mention-list-popover")]//*[@role="option"]',
+            '[role="listbox"] [role="option"]',
+            '[class*="mention" i] [role="option"]',
+            '[class*="suggestion" i] [role="option"]',
+        )
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            for selector in selectors:
+                try:
+                    options = page.locator(selector)
+                    count = min(int(options.count()), 10)
+                except Exception:
+                    continue
+                for index in range(count):
+                    option = options.nth(index)
+                    try:
+                        text = str(option.inner_text(timeout=500) or "")
+                    except Exception:
+                        continue
+                    found = re.search(r"#([^\s#]+)", text)
+                    candidate = (
+                        found.group(1) if found else text.split(" ")[0]
+                    ).casefold()
+                    if candidate != wanted:
+                        continue
+                    try:
+                        UploadHandler._human_click(
+                            page, option, timeout=timeout)
+                    except Exception:
+                        continue
+                    return True
+            try:
+                page.wait_for_timeout(200)
+            except Exception:
+                time.sleep(0.2)
         return False
+
+    TIKTOK_CAPTION_VERIFY_SECONDS = 1.5
+
+    @staticmethod
+    def _verify_tiktok_caption(editor, caption: str) -> None:
+        """Refuse to post if the editor text is not the caption we built.
+
+        Draft.js can expose a partial text right after editing, so re-read for
+        a short window before treating the mismatch as real.
+        """
+        def normalize(value) -> str:
+            return " ".join(
+                str(value or "").replace("​", "").replace("﻿", "").split())
+
+        expected = normalize(caption)
+        deadline = (
+            time.monotonic() + UploadHandler.TIKTOK_CAPTION_VERIFY_SECONDS)
+        while True:
+            try:
+                actual = normalize(editor.inner_text(timeout=2_000))
+            except Exception:
+                return
+            if actual == expected:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "TikTok: caption sau khi nhập không khớp nội dung cần đăng; "
+                    f"cần {expected!r}, hiện tại {actual!r}")
+            time.sleep(0.2)
 
     @staticmethod
     def _find_tiktok_post_button(page):
@@ -2884,9 +4006,52 @@ class UploadHandler:
             except Exception:
                 time.sleep(0.5)
         if last_error:
-            raise last_error
+            raise RuntimeError(
+                f"TikTok: hết {timeout / 1000:g}s chờ video xử lý xong và nút "
+                f"Post sẵn sàng: {last_error}") from last_error
         raise RuntimeError(
-            "TikTok chưa báo video xử lý xong và nút Post chưa sẵn sàng")
+            f"TikTok: hết {timeout / 1000:g}s nhưng video chưa báo xử lý xong "
+            "và nút Post chưa sẵn sàng")
+
+    @staticmethod
+    def _set_tiktok_file_via_cdp(page, path: Path) -> bool:
+        """DOM.setFileInputFiles through raw CDP.
+
+        Playwright's set_input_files can time out on TikTok Studio's hidden
+        input even after resolving it; the CDP call is what other tools use.
+        """
+        try:
+            session = page.context.new_cdp_session(page)
+        except Exception:
+            return False
+        try:
+            evaluated = session.send("Runtime.evaluate", {
+                "expression": (
+                    "document.querySelector('input[type=file][accept^=\"video\"]')"
+                    " || document.querySelector('input[type=file]')"),
+                "returnByValue": False,
+            })
+            object_id = (evaluated or {}).get("result", {}).get("objectId")
+            if not object_id:
+                return False
+            described = session.send(
+                "DOM.describeNode", {"objectId": object_id})
+            backend_id = (described or {}).get(
+                "node", {}).get("backendNodeId")
+            if not backend_id:
+                return False
+            session.send("DOM.setFileInputFiles", {
+                "files": [str(path)],
+                "backendNodeId": backend_id,
+            })
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                session.detach()
+            except Exception:
+                pass
 
     @staticmethod
     def _select_tiktok_upload_file(page, path: Path, timeout: int = 45_000, log: Callable[[str], None] | None = None, crash_state: dict | None = None) -> None:
@@ -2905,11 +4070,18 @@ class UploadHandler:
                     f"TikTok: không tìm thấy file video trên máy để upload: {path}")
             emit(f"TikTok: đang set file {path}")
             try:
-                file_input.set_input_files(str(path))
+                used_cdp = UploadHandler._set_tiktok_file_via_cdp(page, path)
+                if not used_cdp:
+                    emit(
+                        "TikTok: CDP DOM.setFileInputFiles không đặt được file, "
+                        "thử Playwright set_input_files")
+                    file_input.set_input_files(str(path))
             except Exception as exc:
                 raise RuntimeError(
                     f"TikTok: đã tìm thấy input[type=file] nhưng set file thất bại cho {path}: {exc}") from exc
-            emit(f"TikTok: đã set file {path.name}")
+            emit(
+                f"TikTok: đã set file {path.name} qua "
+                f"{'CDP' if used_cdp else 'Playwright'}")
             emit("TikTok: file đã được gửi vào TikTok, tiếp tục chờ ô caption để nhập song song lúc video xử lý")
             return
         button_selectors = (
@@ -2941,7 +4113,9 @@ class UploadHandler:
                 if UploadHandler._has_tiktok_upload_form(page, timeout=1_000):
                     emit("TikTok: đã thấy form caption/upload details")
                     return
-        raise last_error
+        raise RuntimeError(
+            f"TikTok: hết {timeout / 1000:g}s không chọn được file video: "
+            f"{last_error}") from last_error
 
     @staticmethod
     def _has_tiktok_upload_form(page, timeout: int = 1_000) -> bool:
@@ -2990,7 +4164,9 @@ class UploadHandler:
             except Exception as exc:
                 last_error = exc
         if last_error:
-            raise last_error
+            raise RuntimeError(
+                f"TikTok: hết {timeout / 1000:g}s không tìm thấy ô "
+                f"caption/description: {last_error}") from last_error
         raise RuntimeError("Không tìm thấy ô caption/description TikTok")
 
     @staticmethod
@@ -3026,7 +4202,9 @@ class UploadHandler:
             except Exception as exc:
                 last_error = exc
         if last_error:
-            raise last_error
+            raise RuntimeError(
+                f"TikTok: hết {timeout / 1000:g}s không tìm thấy ô chọn file "
+                f"upload: {last_error}") from last_error
         raise RuntimeError("Không tìm thấy ô chọn file upload TikTok")
 
     @staticmethod
@@ -3121,21 +4299,53 @@ class UploadHandler:
                 pass
 
     @staticmethod
-    def _check_tiktok_region(context, expected_region, log: Callable[[str], None] | None = None) -> None:
+    def _check_tiktok_region(context, expected_region,
+                             log: Callable[[str], None] | None = None,
+                             delays: tuple[int, ...] | None = None) -> None:
+        """Wait for Proton VPN with an increasing ladder, checking exit region
+        after each wait. Still wrong after the last wait => stop the job."""
         emit = log or (lambda _message: None)
         expected = UploadHandler._normalize_region(expected_region)
-        if not expected:
-            return
-        actual = UploadHandler._detect_exit_country(context, log=emit)
-        if not actual:
-            raise ManualAction(
-                "TikTok: không xác định được quốc gia exit IP của GPM profile; "
-                "không đăng để tránh sai region. Kiểm tra mạng/proxy trong GPM Login rồi Thử lại.")
-        if not UploadHandler._region_matches(expected, actual):
-            raise ManualAction(
-                f"TikTok: sai region — exit IP đang là {actual}, tài khoản yêu cầu {expected}. "
-                "Kiểm tra proxy trong GPM Login rồi Thử lại.")
-        emit(f"TikTok: region exit IP {actual} khớp tài khoản {expected}")
+        steps = (
+            UploadHandler.TIKTOK_VPN_WAIT_STEPS
+            if delays is None else tuple(delays))
+        last_actual = ""
+        for attempt, seconds in enumerate(steps, 1):
+            if seconds > 0:
+                emit(
+                    f"TikTok: chờ VPN load lần {attempt}/{len(steps)} "
+                    f"({seconds}s)")
+                time.sleep(seconds)
+            last_actual = UploadHandler._detect_exit_country(context, log=emit)
+            if last_actual and (
+                    not expected
+                    or UploadHandler._region_matches(expected, last_actual)):
+                if expected:
+                    emit(
+                        f"TikTok: region exit IP {last_actual} khớp tài khoản "
+                        f"{expected} sau {attempt} lần chờ VPN")
+                else:
+                    emit(
+                        f"TikTok: VPN đã hoạt động, exit IP {last_actual} "
+                        f"sau {attempt} lần chờ")
+                return
+            emit(
+                f"TikTok: VPN chưa sẵn sàng lần {attempt}/{len(steps)}: "
+                f"exit IP {last_actual or 'không xác định'}, cần "
+                f"{expected or 'đọc được exit IP'}")
+        wait_text = "/".join(str(step) for step in steps)
+        if not last_actual:
+            raise TikTokVpnNotReady(
+                "TikTok: sau các lần chờ VPN "
+                f"({wait_text} giây) vẫn không xác định được quốc gia exit IP "
+                "của GPM profile; không đăng để tránh sai region. "
+                "Đã dừng job và đóng profile. Kiểm tra mạng/proxy trong GPM "
+                "Login rồi Thử lại.")
+        raise TikTokVpnNotReady(
+            f"TikTok: sai region — exit IP đang là {last_actual}, tài khoản "
+            f"yêu cầu {expected} sau các lần chờ VPN ({wait_text} giây). "
+            "Đã dừng job và đóng profile. Kiểm tra proxy trong GPM Login rồi "
+            "Thử lại.")
 
     @staticmethod
     def _post_caption_match_key(caption: str) -> str:
@@ -3159,17 +4369,23 @@ class UploadHandler:
     @staticmethod
     def _recent_post_matches_caption(context, caption: str,
                                      log: Callable[[str], None] | None = None,
-                                     warn: Callable[[str], None] | None = None) -> bool:
+                                     warn: Callable[[str], None] | None = None,
+                                     page=None) -> bool:
         emit = log or (lambda _message: None)
         emit_warning = warn or emit
         key = UploadHandler._post_caption_match_key(caption)
         if not key:
             emit("TikTok: caption không đủ khác biệt để kiểm tra đăng trùng, bỏ qua")
             return False
-        page = context.new_page()
+        own_page = page is None
+        if own_page:
+            page = context.new_page()
         try:
-            page.goto(UploadHandler.TIKTOK_CONTENT_URL,
-                      wait_until="domcontentloaded", timeout=15_000)
+            if not UploadHandler._is_tiktok_content_page(page):
+                page.goto(UploadHandler.TIKTOK_CONTENT_URL,
+                          wait_until="domcontentloaded", timeout=15_000)
+            else:
+                emit("TikTok: đọc danh sách post trên tab nội dung đang mở")
             texts: list[str] = []
             for selector in (
                 '[data-e2e="post-item"]',
@@ -3198,10 +4414,11 @@ class UploadHandler:
                 f"TikTok: không đọc được danh sách post gần nhất, bỏ qua kiểm tra đăng trùng: {exc}")
             return False
         finally:
-            try:
-                page.close()
-            except Exception:
-                pass
+            if own_page:
+                try:
+                    page.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def _has_tiktok_publish_success_text(page) -> bool:
@@ -3220,8 +4437,7 @@ class UploadHandler:
             if text and UploadHandler.TIKTOK_PUBLISH_SUCCESS_TEXT.search(text):
                 return True
         try:
-            url = str(page.url or "")
-            if "/tiktokstudio/content" in url:
+            if UploadHandler._is_tiktok_content_page(page):
                 # The content list labels old posts as published; only the
                 # exact caption check can prove this upload exists.
                 return False
@@ -3239,21 +4455,16 @@ class UploadHandler:
         emit = log or (lambda _message: None)
         emit_warning = warn or emit
         deadline = time.monotonic() + timeout / 1000
-        start = time.monotonic()
         next_content_check = 0.0
-        clicked_post_again = False
         emit("TikTok: đã bấm Post, đang chờ xác nhận đăng")
         while time.monotonic() < deadline:
             UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
             UploadHandler._confirm_tiktok_post_if_needed(
                 page, timeout=500, log=emit)
             if UploadHandler._is_tiktok_upload_page(page):
-                if (not clicked_post_again
-                        and time.monotonic() - start > 5
-                        and UploadHandler._is_tiktok_post_button_ready(post, timeout=500)):
-                    emit("TikTok: nút Post vẫn còn, bấm lại một lần")
-                    UploadHandler._human_click(page, post)
-                    clicked_post_again = True
+                # Never click Post a second time: a duplicate click can create
+                # a second post when TikTok is slow to react.
+                pass
             else:
                 try:
                     url = str(page.url or "")
@@ -3270,18 +4481,22 @@ class UploadHandler:
                     now = time.monotonic()
                     if now >= next_content_check:
                         next_content_check = now + 10
+                        reuse = (
+                            page if UploadHandler._is_tiktok_content_page(page)
+                            else None)
                         if UploadHandler._recent_post_matches_caption(
-                                context, caption, log=emit, warn=emit_warning):
+                                context, caption, log=emit, warn=emit_warning,
+                                page=reuse):
                             emit("TikTok: đã xác nhận post trên trang nội dung")
                             return
             try:
                 page.wait_for_timeout(500)
             except Exception:
                 time.sleep(0.5)
-        raise ManualAction(
-            "TikTok: bấm Post nhưng chưa xác nhận được đăng thành công "
-            "(URL, toast, hoặc danh sách post). Kiểm tra TikTok trong GPM profile rồi bấm "
-            "Thử lại; app không tự đăng lại để tránh đăng trùng.")
+        emit_warning(
+            "TikTok: đã bấm Post nhưng chưa xác nhận được đăng thành công "
+            "(URL, toast, hoặc danh sách post); coi như đã đăng theo quy tắc "
+            "đã bấm Post, không upload lại")
 
     @staticmethod
     def _confirm_tiktok_post_if_needed(page, timeout: int = 3_000,
@@ -3336,6 +4551,12 @@ class UploadHandler:
 
 class ManualAction(RuntimeError):
     pass
+
+
+class TikTokVpnNotReady(ManualAction):
+    """VPN/exit region still wrong after all wait attempts: close the profile."""
+
+    close_profile = True
 
 
 def gpm_profiles_cache_path(settings: Settings) -> Path:
@@ -3514,16 +4735,31 @@ class GpmLoginClient:
         profile_id = str(profile_id or "").strip()
         if not profile_id:
             raise ManualAction("GPM Profile ID đang trống")
-        response = self._get_json(
-            f"/profiles/stop/{urllib.parse.quote(profile_id, safe='')}")
-        if isinstance(response, dict) and response.get("success") is False:
-            message = response.get("message") or response.get(
-                "msg") or response.get("error") or "GPM API báo lỗi khi stop profile"
-            if str(message).strip().lower() in {"ok", "success", "successful", "profile stopped", "stopped"}:
-                return response
-            raise ManualAction(
-                f"Không đóng được GPM profile {profile_id}: {message}")
-        return response
+        quoted_id = urllib.parse.quote(profile_id, safe="")
+        # GPM build 129+ answers /profiles/stop with success but leaves the
+        # browser running; /profiles/close really kills it. Try close first,
+        # then fall back to stop for older builds.
+        last_error: ManualAction | None = None
+        for path in (f"/profiles/close/{quoted_id}",
+                     f"/profiles/stop/{quoted_id}"):
+            try:
+                response = self._get_json(path)
+            except ManualAction as exc:
+                last_error = exc
+                continue
+            if isinstance(response, dict) and response.get("success") is False:
+                message = response.get("message") or response.get(
+                    "msg") or response.get("error") or "GPM API báo lỗi khi stop profile"
+                if str(message).strip().lower() in {
+                        "ok", "success", "successful", "profile stopped",
+                        "stopped"}:
+                    return response
+                last_error = ManualAction(
+                    f"Không đóng được GPM profile {profile_id}: {message}")
+                continue
+            return response
+        raise last_error or ManualAction(
+            f"Không đóng được GPM profile {profile_id}")
 
     @classmethod
     def _extract_cdp_url(cls, payload: object) -> str:
@@ -3693,7 +4929,16 @@ class PipelineOrchestrator:
         if self.is_alive:
             return
         self.stop_event.clear()
-        self.db.recover_expired_leases()
+        # Hold every leftover job; only work created after the workers start
+        # may run without the user pressing Thử lại.
+        held = self.db.hold_unfinished_jobs()
+        if held:
+            self.db.event(
+                None, "INFO",
+                f"Đã giữ {held} job chưa chạy; bấm Thử lại hoặc Bỏ qua "
+                "ở mục Cần bạn xử lý trên Tổng quan")
+        # Post was already clicked in a previous run: count it as posted.
+        self.handlers["upload"].finish_posting_tasks()
         self.threads = []
         for kind, count in self._worker_counts().items():
             for index in range(count):
@@ -3711,12 +4956,20 @@ class PipelineOrchestrator:
         self.pause_event.set()
 
     def kill_running_jobs(self) -> tuple[int, int]:
-        """Stop leased jobs, then terminate their running child processes."""
+        """Stop leased jobs, their child processes, and every open GPM profile."""
         stopped = self.db.stop_running_jobs()
         killed = kill_active_processes()
         self.db.event(
             None, "WARNING",
             f"Kill job: đã dừng {stopped} job, dừng {killed} tiến trình đang chạy")
+        # Closing profiles waits on the account lock a running upload may
+        # hold, so do it off the UI thread.
+        threading.Thread(
+            target=UploadHandler.close_all_profiles,
+            args=(self.db, self.settings),
+            name="gpm-close-after-kill",
+            daemon=True,
+        ).start()
         return stopped, killed
 
     def stop(self, timeout: float = 10) -> None:
@@ -3727,6 +4980,7 @@ class PipelineOrchestrator:
         if not any(thread.is_alive() for thread in self.threads):
             self.threads = []
             self.thread = None
+            UploadHandler.close_all_profiles(self.db, self.settings)
 
     KIND_LABELS = {
         "download": "tải video",
@@ -3750,7 +5004,7 @@ class PipelineOrchestrator:
             with self.db.connect() as connection:
                 media = connection.execute(
                     """SELECT m.title,m.youtube_video_id,m.channel_id,m.source_url,
-                              c.title AS channel_title
+                              m.upload_account_id,c.title AS channel_title
                        FROM media_items m
                        LEFT JOIN channels c ON c.channel_id=m.channel_id
                        WHERE m.id=?""",
@@ -3784,6 +5038,11 @@ class PipelineOrchestrator:
                         ).fetchone()
                         if test_account_id else None
                     )
+                    if not row and media["upload_account_id"]:
+                        row = connection.execute(
+                            "SELECT name FROM tiktok_accounts WHERE id=?",
+                            (int(media["upload_account_id"]),),
+                        ).fetchone()
                     if not row:
                         row = channel_account(connection, media["channel_id"])
                     if row:
@@ -3822,6 +5081,7 @@ class PipelineOrchestrator:
                 continue
             details = self._job_details(job)
             started = time.monotonic()
+            force_close_profile = False
             try:
                 self.db.event(job["id"], "INFO", f"Bắt đầu {details}")
                 self.handlers[job["kind"]].run(job)
@@ -3838,12 +5098,38 @@ class PipelineOrchestrator:
             except ManualAction as exc:
                 self.db.manual_action(job["id"], str(exc))
                 self.db.event(job["id"], "WARNING", str(exc))
+                force_close_profile = bool(
+                    getattr(exc, "close_profile", False))
+                self._stop_video_uploads_after_failure(job, str(exc))
             except Exception as exc:
                 LOGGER.exception("Job %s failed", job["id"])
                 self._handle_job_error(job["id"], str(exc), job["kind"])
+                self._stop_video_uploads_after_failure(job, str(exc))
+            finally:
+                # Failed/stopped jobs must not leave a prewarmed GPM profile open.
+                UploadHandler.close_idle_profile_for_job(
+                    self.db, self.settings, job, force=force_close_profile)
+
+    def _stop_video_uploads_after_failure(self, job, message: str) -> None:
+        """Cancel the remaining parts of the failed video; other videos continue."""
+        if job["kind"] != "upload":
+            return
+        stopped = self.db.stop_video_uploads(
+            int(job["media_item_id"]), int(job["id"]), message)
+        if stopped:
+            self.db.event(
+                None, "WARNING",
+                f"Dừng {stopped} phần còn lại của video do lỗi upload: "
+                f"{message[:500]}")
 
     def _handle_job_error(self, job_id: int, message: str, kind: str = "") -> None:
         """Apply the configured failed-job policy for a crashed job."""
+        if kind == "upload":
+            # TikTok uploads never retry automatically: the failing job stops,
+            # other channels/uploads keep running.
+            self.db.fail(job_id, message, retry=False)
+            self.db.event(job_id, "ERROR", message)
+            return
         policy = str(getattr(self.settings, "failed_job_policy", "retry") or "retry")
         lowered = message.lower()
         # YouTube demanding cookies will not fix itself on retry.

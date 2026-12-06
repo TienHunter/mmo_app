@@ -180,6 +180,15 @@ class SettingsPage(QWidget):
         self.webhook_port = QSpinBox()
         self.webhook_port.setRange(1, 65535)
         form.addRow("WebSub port", self.webhook_port)
+        self.webhook_random_port = QCheckBox(
+            "Random port mỗi lần Bắt đầu (49152–65535)")
+        self.webhook_random_port.setToolTip(
+            "Bỏ qua port cố định ở trên; mỗi lần Bắt đầu hoặc lưu thay đổi "
+            "WebSub sẽ chọn ngẫu nhiên một port trống từ 49152 đến 65535. "
+            "Quick tunnel tự trỏ vào port thật đang lắng nghe.")
+        self.webhook_random_port.toggled.connect(
+            lambda checked: self.webhook_port.setEnabled(not checked))
+        form.addRow("", self.webhook_random_port)
         self.cloudflare_quick_tunnel = QCheckBox(
             "Tự chạy Cloudflare quick tunnel và dùng URL cho WebSub")
         self.cloudflare_quick_tunnel.setToolTip(
@@ -578,6 +587,8 @@ class SettingsPage(QWidget):
         self.public_domain.setText(s.public_domain)
         self.webhook_host.setText(s.webhook_host)
         self.webhook_port.setValue(s.webhook_port)
+        self.webhook_random_port.setChecked(bool(s.webhook_random_port))
+        self.webhook_port.setEnabled(not s.webhook_random_port)
         self.cloudflare_quick_tunnel.setChecked(
             bool(s.cloudflare_quick_tunnel))
         self.quick_tunnel_status.setText(
@@ -619,6 +630,7 @@ class SettingsPage(QWidget):
             s.public_domain != self.public_domain.text().strip()
             or s.webhook_host != self.webhook_host.text().strip()
             or s.webhook_port != self.webhook_port.value()
+            or s.webhook_random_port != self.webhook_random_port.isChecked()
         )
         s.download_dir = self.download_dir.text().strip()
         s.output_dir = self.output_dir.text().strip()
@@ -630,6 +642,7 @@ class SettingsPage(QWidget):
         s.public_domain = self.public_domain.text().strip().rstrip("/")
         s.webhook_host = self.webhook_host.text().strip() or "127.0.0.1"
         s.webhook_port = self.webhook_port.value()
+        s.webhook_random_port = self.webhook_random_port.isChecked()
         s.cloudflare_quick_tunnel = self.cloudflare_quick_tunnel.isChecked()
         s.ytdlp_update_mode = self.ytdlp_update_mode.currentData() or "off"
         s.cloudflared_update_mode = (

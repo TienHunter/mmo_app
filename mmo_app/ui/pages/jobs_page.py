@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ..components import CopyableTable, TablePager, TableSorter
+from ..components import CopyableTable, TablePager, TableSorter, show_toast
 from ..services.repository import (
     JOB_KIND_LABELS,
     JOB_STATUS_LABELS,
@@ -61,6 +61,16 @@ class JobsPage(QWidget):
         words.addWidget(subtitle)
         header_layout.addLayout(words, 1)
         header_layout.addStretch()
+        retry = QPushButton("Thử lại")
+        retry.setToolTip(
+            "Đưa các job đang chọn ở trạng thái Cần xử lý hoặc Lỗi về hàng đợi.")
+        retry.clicked.connect(self._retry)
+        header_layout.addWidget(retry)
+        skip = QPushButton("Bỏ qua")
+        skip.setToolTip(
+            "Hủy các job đang chọn ở trạng thái Cần xử lý hoặc Lỗi.")
+        skip.clicked.connect(self._skip)
+        header_layout.addWidget(skip)
         refresh = QPushButton("Làm mới")
         refresh.clicked.connect(lambda: self.refresh(reset_page=False))
         header_layout.addWidget(refresh)
@@ -105,6 +115,40 @@ class JobsPage(QWidget):
     def _sort_changed(self) -> None:
         self.pager.reset()
         self._render_page()
+
+    ACTIONABLE = ("manual_action", "failed")
+
+    def _selected_jobs(self) -> list[dict]:
+        rows = sorted({index.row() for index in self.table.selectedIndexes()})
+        return [self._page_rows[row] for row in rows if row < len(self._page_rows)]
+
+    def _retry(self) -> None:
+        jobs = [job for job in self._selected_jobs()
+                if job["status"] in self.ACTIONABLE]
+        if not jobs:
+            show_toast(
+                self,
+                "Chọn job ở trạng thái Cần xử lý hoặc Lỗi để thử lại.",
+                "warning")
+            return
+        for job in jobs:
+            self.repository.retry_job(int(job["id"]))
+        self.refresh(reset_page=False)
+        show_toast(self, f"Đã đưa {len(jobs)} job trở lại hàng đợi.", "success")
+
+    def _skip(self) -> None:
+        jobs = [job for job in self._selected_jobs()
+                if job["status"] in self.ACTIONABLE]
+        if not jobs:
+            show_toast(
+                self,
+                "Chọn job ở trạng thái Cần xử lý hoặc Lỗi để bỏ qua.",
+                "warning")
+            return
+        for job in jobs:
+            self.repository.cancel_job(int(job["id"]))
+        self.refresh(reset_page=False)
+        show_toast(self, f"Đã bỏ qua {len(jobs)} job.", "success")
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)

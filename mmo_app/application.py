@@ -8,7 +8,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .database import Database
-from .services import PipelineOrchestrator, YouTubeService
+from .services import PipelineOrchestrator, UploadHandler, YouTubeService
 from .settings import Settings
 from .settings import bundled_path
 from .tunnel import CloudflareQuickTunnel
@@ -41,6 +41,7 @@ class Application:
             event=lambda level, message: self.database.event(
                 None, level.upper(), message),
             on_recovered=self._on_tunnel_recovered,
+            local_port=lambda: self.websub.port,
         )
         self.stop_event = threading.Event()
         self.websub_scheduler_thread: threading.Thread | None = None
@@ -87,6 +88,7 @@ class Application:
         self.websub.stop()
         self.youtube_notifications.stop()
         self.pipeline.pause()
+        UploadHandler.close_all_profiles(self.database, self.settings)
         self.tunnel.stop()
         if self.websub_scheduler_thread:
             self.websub_scheduler_thread.join(3)

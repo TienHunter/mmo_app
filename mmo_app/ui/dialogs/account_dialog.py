@@ -124,6 +124,12 @@ class AccountDialog(QDialog):
         self.caption_mode.addItem("Caption cố định", "fixed")
         self.caption_mode.addItem("Sinh caption bằng AI", "ai")
         account_form.addRow("Nguồn caption", self.caption_mode)
+        self.caption_hashtags_only = QCheckBox(
+            "Chỉ điền hashtag lên mô tả (bỏ title)")
+        self.caption_hashtags_only.setToolTip(
+            "Bật: TikTok chỉ nhận hashtag, không nhập title. Nguồn AI thì lấy "
+            "hashtag AI sinh; nguồn cố định thì lấy ô \"Hashtag caption\".")
+        account_form.addRow("", self.caption_hashtags_only)
         caption_hint = QLabel(
             "Caption cố định và cấu hình AI dùng chung trong Cài đặt. "
             "Chọn \"Theo Cài đặt chung\" để dùng nguồn caption mặc định."
@@ -214,6 +220,12 @@ class AccountDialog(QDialog):
         storage_form.addRow(
             "Thư mục video đã cắt", self._path_row(self.output_dir, "dir"))
 
+        self.bell_enabled = QCheckBox("Bật chuông khi nhận video mới")
+        self.bell_enabled.setChecked(True)
+        self.bell_enabled.setToolTip(
+            "Tắt để tài khoản này không kêu chuông thông báo khi nhận video mới.")
+        storage_form.addRow("", self.bell_enabled)
+
         self.notification_sound = QLineEdit()
         self.notification_sound.setPlaceholderText("Để trống để dùng âm thanh mặc định của Windows")
         self.notification_sound.setToolTip("Hỗ trợ WAV và MP3; chuông lặp theo thời gian cấu hình ở Cài đặt chung và có nút tắt.")
@@ -263,7 +275,12 @@ class AccountDialog(QDialog):
                 else bool(defaults.get("publish_enabled", False)))
             self.caption_mode.setCurrentIndex(
                 max(0, self.caption_mode.findData(account.get("caption_mode") or "")))
+            self.caption_hashtags_only.setChecked(
+                bool(account.get("caption_hashtags_only")))
             self.output_dir.setText(account.get("output_dir") or "")
+            bell_enabled = account.get("bell_enabled")
+            self.bell_enabled.setChecked(
+                bool(bell_enabled) if bell_enabled is not None else True)
             self.notification_sound.setText(account.get("notification_sound") or "")
 
         # Known profiles: the user picks one. Without any profile list, keep the
@@ -354,10 +371,12 @@ class AccountDialog(QDialog):
             "publish_enabled": self.publish_enabled.isChecked(),
             "caption_mode": self.caption_mode.currentData() or "",
             "caption_text": str(self._account.get("caption_text") or ""),
+            "caption_hashtags_only": self.caption_hashtags_only.isChecked(),
             "ai_api_url": str(self._account.get("ai_api_url") or ""),
             "ai_api_key": str(self._account.get("ai_api_key") or ""),
             "ai_model": str(self._account.get("ai_model") or ""),
             "ai_system_prompt": str(self._account.get("ai_system_prompt") or ""),
             "output_dir": self.output_dir.text().strip(),
             "notification_sound": self.notification_sound.text().strip(),
+            "bell_enabled": self.bell_enabled.isChecked(),
         }

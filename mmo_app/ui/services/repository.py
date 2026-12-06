@@ -362,6 +362,7 @@ class UIRepository:
         caption_text: str = "",
         output_dir: str = "",
         notification_sound: str = "",
+        bell_enabled: bool = True,
         split_enabled: bool | None = None,
         overlay_enabled: bool | None = None,
         background_path: str = "",
@@ -372,20 +373,25 @@ class UIRepository:
         ai_system_prompt: str = "",
         trim_start_seconds: int = 0,
         trim_end_seconds: int = 0,
+        caption_hashtags_only: bool = False,
     ) -> int:
         with self.database.connect() as connection:
             cursor = connection.execute(
                 """INSERT INTO tiktok_accounts(
                      name,mode,endpoint,gpm_profile_id,region,hashtags,daily_limit,
                      speed,zoom_width_percent,zoom_height_percent,
-                     caption_mode,caption_text,output_dir,notification_sound,
+                     caption_mode,caption_text,caption_hashtags_only,
+                     output_dir,notification_sound,
+                     bell_enabled,
                      split_enabled,overlay_enabled,background_path,publish_enabled,
                      ai_api_url,ai_api_key,ai_model,ai_system_prompt,
                      trim_start_seconds,trim_end_seconds)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
-                 caption_mode, caption_text, output_dir, notification_sound,
+                 caption_mode, caption_text, 1 if caption_hashtags_only else 0,
+                 output_dir, notification_sound,
+                 1 if bell_enabled else 0,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt,
@@ -416,6 +422,7 @@ class UIRepository:
         caption_text: str = "",
         output_dir: str = "",
         notification_sound: str = "",
+        bell_enabled: bool = True,
         split_enabled: bool | None = None,
         overlay_enabled: bool | None = None,
         background_path: str = "",
@@ -427,20 +434,25 @@ class UIRepository:
         region: str = "",
         trim_start_seconds: int = 0,
         trim_end_seconds: int = 0,
+        caption_hashtags_only: bool = False,
     ) -> None:
         with self.database.connect() as connection:
             connection.execute(
                 """UPDATE tiktok_accounts
                    SET name=?,mode=?,endpoint=?,gpm_profile_id=?,hashtags=?,daily_limit=?,
                        speed=?,zoom_width_percent=?,zoom_height_percent=?,
-                       caption_mode=?,caption_text=?,output_dir=?,notification_sound=?,
+                       caption_mode=?,caption_text=?,caption_hashtags_only=?,
+                       output_dir=?,notification_sound=?,
+                       bell_enabled=?,
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
                        ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?,
                        trim_start_seconds=?,trim_end_seconds=?
                    WHERE id=?""",
                 (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
-                 caption_mode, caption_text, output_dir, notification_sound,
+                 caption_mode, caption_text, 1 if caption_hashtags_only else 0,
+                 output_dir, notification_sound,
+                 1 if bell_enabled else 0,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt, region,
@@ -539,8 +551,7 @@ class UIRepository:
                      zoom_width_percent,zoom_height_percent,
                      trim_start_seconds,trim_end_seconds,skip_hours,post_weekdays)
                    VALUES (?,?,?,?,100,?,'',?,?,?,?,?,?,?,?)
-                   ON CONFLICT(channel_id) DO UPDATE SET
-                     route_id=excluded.route_id,
+                   ON CONFLICT(route_id,channel_id) DO UPDATE SET
                      source_url=excluded.source_url,
                      segment_seconds=COALESCE(excluded.segment_seconds, channel_route_sources.segment_seconds),
                      speed=excluded.speed,
@@ -557,7 +568,8 @@ class UIRepository:
                  trim_start_seconds, trim_end_seconds, skip_hours, post_weekdays),
             )
 
-    def update_channel_account(self, channel_id: str, account_id: int) -> None:
+    def update_channel_account(self, channel_id: str, account_id: int,
+                               old_account_id: int | None = None) -> None:
         with self.database.connect() as connection:
             account = connection.execute(
                 "SELECT name FROM tiktok_accounts WHERE id=?", (account_id,)).fetchone()
@@ -578,22 +590,45 @@ class UIRepository:
                     "INSERT INTO channel_routes(name,account_id,active) VALUES (?,?,1)",
                     (account["name"], account_id),
                 ).lastrowid)
-            old = connection.execute(
-                "SELECT route_id FROM channel_route_sources WHERE channel_id=?", (channel_id,)
-            ).fetchone()
-            connection.execute(
-                """INSERT INTO channel_route_sources(
-                     route_id,channel_id,source_url,speed,video_type)
-                   VALUES (?,?,?,0,'all')
-                   ON CONFLICT(channel_id) DO UPDATE SET route_id=excluded.route_id""",
-                (route_id, channel_id, channel["source_url"] or ""),
-            )
+            if old_account_id:
+                old = connection.execute(
+                    """SELECT s.route_id FROM channel_route_sources s
+                       JOIN channel_routes r ON r.id=s.route_id
+                       WHERE s.channel_id=? AND r.account_id=?
+                       ORDER BY r.id LIMIT 1""",
+                    (channel_id, int(old_account_id)),
+                ).fetchone()
+            else:
+                old = connection.execute(
+                    "SELECT route_id FROM channel_route_sources WHERE channel_id=? ORDER BY route_id LIMIT 1",
+                    (channel_id,),
+                ).fetchone()
+            if old and int(old["route_id"]) == route_id:
+                return
             if old:
+                old_route_id = int(old["route_id"])
+                target = connection.execute(
+                    "SELECT 1 FROM channel_route_sources WHERE route_id=? AND channel_id=?",
+                    (route_id, channel_id),
+                ).fetchone()
+                if target:
+                    connection.execute(
+                        "DELETE FROM channel_route_sources WHERE route_id=? AND channel_id=?",
+                        (old_route_id, channel_id))
+                else:
+                    connection.execute(
+                        "UPDATE channel_route_sources SET route_id=? WHERE route_id=? AND channel_id=?",
+                        (route_id, old_route_id, channel_id))
                 connection.execute(
                     """DELETE FROM channel_routes WHERE id=? AND NOT EXISTS (
                          SELECT 1 FROM channel_route_sources WHERE route_id=?)""",
-                    (int(old["route_id"]), int(old["route_id"])),
-                )
+                    (old_route_id, old_route_id))
+            else:
+                connection.execute(
+                    """INSERT OR IGNORE INTO channel_route_sources(
+                         route_id,channel_id,source_url,speed,video_type)
+                       VALUES (?,?,?,0,'all')""",
+                    (route_id, channel_id, channel["source_url"] or ""))
 
     def update_channel_settings(self, channel_id: str, account_id: int,
                                 video_type: str = "all", speed: float = 0.0,
@@ -603,8 +638,9 @@ class UIRepository:
                                 trim_start_seconds: int = 0,
                                 trim_end_seconds: int = 0,
                                 skip_hours: str = "",
-                                post_weekdays: str = "") -> None:
-        self.update_channel_account(channel_id, account_id)
+                                post_weekdays: str = "",
+                                old_account_id: int | None = None) -> None:
+        self.update_channel_account(channel_id, account_id, old_account_id)
         video_type = video_type if video_type in {"all", "long", "short"} else "all"
         speed = max(0.0, min(4.0, float(speed or 0)))
         zoom_width_percent = max(0, min(300, int(zoom_width_percent)))
@@ -614,32 +650,49 @@ class UIRepository:
         skip_hours = normalize_skip_hours(skip_hours)
         post_weekdays = normalize_post_weekdays(post_weekdays)
         with self.database.connect() as connection:
+            route = connection.execute(
+                "SELECT id FROM channel_routes WHERE account_id=? AND active=1 ORDER BY id LIMIT 1",
+                (account_id,),
+            ).fetchone()
+            route_id = int(route["id"]) if route else None
             connection.execute(
                 """UPDATE channel_route_sources SET video_type=?, speed=?,
                      follow_account=?, zoom_width_percent=?, zoom_height_percent=?,
                      trim_start_seconds=?, trim_end_seconds=?, skip_hours=?,
                      post_weekdays=?
-                   WHERE channel_id=?""",
+                   WHERE channel_id=? AND (? IS NULL OR route_id=?)""",
                 (video_type, speed, 1 if follow_account else 0,
                  zoom_width_percent, zoom_height_percent,
                  trim_start_seconds, trim_end_seconds, skip_hours,
-                 post_weekdays, channel_id),
+                 post_weekdays, channel_id, route_id, route_id),
             )
 
-    def delete_channel(self, channel_id: str) -> None:
+    def delete_channel(self, channel_id: str, account_id: int | None = None) -> None:
         with self.database.connect() as connection:
-            routes = connection.execute(
-                "SELECT route_id FROM channel_route_sources WHERE channel_id=?", (channel_id,)
-            ).fetchall()
-            connection.execute(
-                "DELETE FROM channel_route_sources WHERE channel_id=?", (channel_id,))
-            connection.execute("DELETE FROM channels WHERE channel_id=?", (channel_id,))
+            if account_id:
+                routes = connection.execute(
+                    """SELECT s.route_id FROM channel_route_sources s
+                       JOIN channel_routes r ON r.id=s.route_id
+                       WHERE s.channel_id=? AND r.account_id=?""",
+                    (channel_id, int(account_id)),
+                ).fetchall()
+            else:
+                routes = connection.execute(
+                    "SELECT route_id FROM channel_route_sources WHERE channel_id=?", (channel_id,)
+                ).fetchall()
             for route in routes:
+                connection.execute(
+                    "DELETE FROM channel_route_sources WHERE route_id=? AND channel_id=?",
+                    (int(route["route_id"]), channel_id))
                 connection.execute(
                     """DELETE FROM channel_routes WHERE id=? AND NOT EXISTS (
                          SELECT 1 FROM channel_route_sources WHERE route_id=?)""",
-                    (int(route["route_id"]), int(route["route_id"])),
-                )
+                    (int(route["route_id"]), int(route["route_id"])))
+            remaining = connection.execute(
+                "SELECT 1 FROM channel_route_sources WHERE channel_id=? LIMIT 1",
+                (channel_id,)).fetchone()
+            if not remaining:
+                connection.execute("DELETE FROM channels WHERE channel_id=?", (channel_id,))
 
     def set_channel_active(self, channel_id: str, active: bool) -> None:
         with self.database.connect() as connection:
@@ -651,7 +704,8 @@ class UIRepository:
     def active_channels(self) -> list[dict[str, Any]]:
         with self.database.connect() as connection:
             rows = connection.execute(
-                """SELECT s.channel_id, s.source_url FROM channel_route_sources s
+                """SELECT DISTINCT s.channel_id, s.source_url
+                   FROM channel_route_sources s
                    JOIN channels c ON c.channel_id = s.channel_id AND c.active=1"""
             ).fetchall()
         return [dict(row) for row in rows]
@@ -685,9 +739,12 @@ class UIRepository:
                           t.name AS account_name, t.id AS account_id
                    FROM media_items m
                    LEFT JOIN channels c ON c.channel_id = m.channel_id
-                   LEFT JOIN channel_route_sources s ON s.channel_id = m.channel_id
-                   LEFT JOIN channel_routes r ON r.id = s.route_id AND r.active=1
-                   LEFT JOIN tiktok_accounts t ON t.id = r.account_id
+                   LEFT JOIN tiktok_accounts t ON t.id = COALESCE(
+                       m.upload_account_id,
+                       (SELECT r2.account_id FROM channel_route_sources s2
+                        JOIN channel_routes r2 ON r2.id = s2.route_id AND r2.active = 1
+                        WHERE s2.channel_id = m.channel_id
+                        ORDER BY r2.id LIMIT 1))
                    {where}
                    ORDER BY m.id DESC LIMIT ?"""
         params.append(limit)
@@ -721,9 +778,12 @@ class UIRepository:
                           m.title AS video_title, rt.name AS account_name
                    FROM artifacts a
                    JOIN media_items m ON m.id = a.media_item_id
-                   LEFT JOIN channel_route_sources s ON s.channel_id = m.channel_id
-                   LEFT JOIN channel_routes r ON r.id = s.route_id AND r.active = 1
-                   LEFT JOIN tiktok_accounts rt ON rt.id = r.account_id
+                   LEFT JOIN tiktok_accounts rt ON rt.id = COALESCE(
+                       m.upload_account_id,
+                       (SELECT r2.account_id FROM channel_route_sources s2
+                        JOIN channel_routes r2 ON r2.id = s2.route_id AND r2.active = 1
+                        WHERE s2.channel_id = m.channel_id
+                        ORDER BY r2.id LIMIT 1))
                    WHERE a.kind = 'rendered'
                      AND NOT EXISTS (SELECT 1 FROM upload_tasks u2
                                      WHERE u2.artifact_id = a.id)
@@ -772,7 +832,7 @@ class UIRepository:
 
     def revert_upload_task_posted(self, task: dict[str, Any]) -> bool:
         """Undo a posted mark; removes tasks that only the manual mark created."""
-        if task["id"] is None or task["status"] != "completed":
+        if task["id"] is None or task["status"] not in {"completed", "posting"}:
             return False
         with self.database.connect() as connection:
             has_job = connection.execute(
@@ -780,6 +840,8 @@ class UIRepository:
                 (f"upload:{task['id']}",),
             ).fetchone()
             if has_job:
+                # Stays waiting: Bắt đầu must not auto-post it. The user
+                # queues it again with "Thử lại đăng" in the queue.
                 connection.execute(
                     "UPDATE upload_tasks SET status='pending',posted_at=NULL WHERE id=?",
                     (task["id"],))
@@ -793,6 +855,48 @@ class UIRepository:
                      JOIN artifacts a ON a.id = u.artifact_id
                      WHERE a.media_item_id=? AND u.status='completed')""",
                 (utc_now(), task["media_item_id"], task["media_item_id"]))
+        return True
+
+    def retry_upload_task(self, task: dict[str, Any]) -> bool:
+        """Queue a waiting/cancelled task's upload job again from the queue page."""
+        task_id = task.get("id")
+        if task_id is None:
+            return False
+        with self.database.connect() as connection:
+            row = connection.execute(
+                """SELECT u.status, j.status AS job_status
+                   FROM upload_tasks u
+                   LEFT JOIN jobs j ON j.idempotency_key='upload:'||u.id
+                   WHERE u.id=?""",
+                (task_id,),
+            ).fetchone()
+            if (not row or row["status"] not in {"pending", "cancelled"}
+                    or row["job_status"] == "leased"):
+                return False
+            connection.execute(
+                "UPDATE upload_tasks SET status='pending',error_message=NULL WHERE id=?",
+                (task_id,))
+        self.database.requeue_upload_task(int(task_id))
+        return True
+
+    def cancel_upload_task(self, task: dict[str, Any]) -> bool:
+        """Cancel a waiting task so the upload never starts unless retried."""
+        task_id = task.get("id")
+        if task_id is None:
+            return False
+        now = utc_now()
+        with self.database.connect() as connection:
+            cursor = connection.execute(
+                "UPDATE upload_tasks SET status='cancelled' "
+                "WHERE id=? AND status='pending'",
+                (task_id,))
+            if cursor.rowcount == 0:
+                return False
+            connection.execute(
+                """UPDATE jobs SET status='cancelled', error_message=?,
+                   lease_owner=NULL, lease_expires_at=NULL, updated_at=?
+                   WHERE kind='upload' AND idempotency_key=?""",
+                ("Đã hủy đăng trong Hàng đợi", now, f"upload:{task_id}"))
         return True
 
     def list_events(
@@ -828,9 +932,12 @@ class UIRepository:
                    LEFT JOIN tiktok_accounts ut ON ut.id = u.account_id
                    LEFT JOIN tiktok_accounts tt ON tt.id = CASE WHEN json_valid(j.payload)
                         THEN json_extract(j.payload, '$.test_account_id') END
-                   LEFT JOIN channel_route_sources s ON s.channel_id = m.channel_id
-                   LEFT JOIN channel_routes r ON r.id = s.route_id AND r.active = 1
-                   LEFT JOIN tiktok_accounts rt ON rt.id = r.account_id
+                   LEFT JOIN tiktok_accounts rt ON rt.id = COALESCE(
+                       m.upload_account_id,
+                       (SELECT r2.account_id FROM channel_route_sources s2
+                        JOIN channel_routes r2 ON r2.id = s2.route_id AND r2.active = 1
+                        WHERE s2.channel_id = m.channel_id
+                        ORDER BY r2.id LIMIT 1))
                    {where}
                    ORDER BY e.id DESC LIMIT ?"""
         params.append(limit)

@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS channels(
 CREATE TABLE IF NOT EXISTS media_items(
  id INTEGER PRIMARY KEY, youtube_video_id TEXT UNIQUE, channel_id TEXT, title TEXT, source_url TEXT,
  published_at TEXT, status TEXT NOT NULL DEFAULT 'discovered', caption TEXT NOT NULL DEFAULT '', error_message TEXT,
+ upload_account_id INTEGER,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS artifacts(
  id INTEGER PRIMARY KEY, media_item_id INTEGER NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
@@ -31,7 +32,9 @@ CREATE TABLE IF NOT EXISTS tiktok_accounts(
  hashtags TEXT NOT NULL DEFAULT '', speed REAL NOT NULL DEFAULT 1.0,
  zoom_width_percent INTEGER NOT NULL DEFAULT 100, zoom_height_percent INTEGER NOT NULL DEFAULT 100,
  caption_mode TEXT NOT NULL DEFAULT 'fixed', caption_text TEXT NOT NULL DEFAULT '',
+ caption_hashtags_only INTEGER NOT NULL DEFAULT 0,
  output_dir TEXT NOT NULL DEFAULT '', notification_sound TEXT NOT NULL DEFAULT '',
+ bell_enabled INTEGER NOT NULL DEFAULT 1,
  split_enabled INTEGER, overlay_enabled INTEGER, background_path TEXT NOT NULL DEFAULT '',
  publish_enabled INTEGER, ai_api_url TEXT NOT NULL DEFAULT '', ai_api_key TEXT NOT NULL DEFAULT '',
  ai_model TEXT NOT NULL DEFAULT '', ai_system_prompt TEXT NOT NULL DEFAULT '',
@@ -49,7 +52,7 @@ CREATE TABLE IF NOT EXISTS channel_route_sources(
  follow_account INTEGER NOT NULL DEFAULT 1,
  zoom_width_percent INTEGER NOT NULL DEFAULT 100, zoom_height_percent INTEGER NOT NULL DEFAULT 100,
  trim_start_seconds INTEGER NOT NULL DEFAULT 0, trim_end_seconds INTEGER NOT NULL DEFAULT 0,
- PRIMARY KEY(route_id,channel_id), UNIQUE(channel_id),
+ PRIMARY KEY(route_id,channel_id),
  FOREIGN KEY(route_id) REFERENCES channel_routes(id) ON DELETE CASCADE,
  FOREIGN KEY(channel_id) REFERENCES channels(channel_id));
 CREATE TABLE IF NOT EXISTS upload_tasks(

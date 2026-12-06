@@ -13,9 +13,9 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ...services import YouTubeService, load_gpm_profiles_cache, local_today
+from ...services import UploadHandler, YouTubeService, load_gpm_profiles_cache, local_today
 from ..components import EmptyState, StatusBadge, show_toast
-from ..dialogs import AccountDialog
+from ..dialogs import AccountDialog, TestUploadDialog
 from ..services.repository import UIRepository
 
 
@@ -46,12 +46,47 @@ class _VideoLinkWorker(QRunnable):
             self.signals.finished.emit(media_id, self.account_name)
 
 
+class _TestUploadSignals(QObject):
+    finished = Signal(str, bool)
+    failed = Signal(str)
+
+
+class _TestUploadWorker(QRunnable):
+    def __init__(self, database, settings, account: dict, values: dict):
+        super().__init__()
+        self.database = database
+        self.settings = settings
+        self.account = account
+        self.values = values
+        self.signals = _TestUploadSignals()
+
+    def run(self) -> None:
+        try:
+            UploadHandler(self.database, self.settings).manual_upload_file(
+                self.values["path"],
+                "",
+                "gpm",
+                gpm_profile_id=str(self.account.get("gpm_profile_id") or ""),
+                account_id=int(self.account["id"]),
+                publish=bool(self.values["publish"]),
+                title=str(self.values["title"]),
+                hashtags=str(self.values["hashtags"]),
+            )
+        except Exception as exc:
+            self.signals.failed.emit(str(exc))
+        else:
+            self.signals.finished.emit(
+                str(self.account.get("name") or ""),
+                bool(self.values["publish"]))
+
+
 class AccountsPage(QWidget):
     def __init__(self, application: Application):
         super().__init__()
         self.application = application
         self.repository = UIRepository(application.database)
         self._video_link_workers: list[_VideoLinkWorker] = []
+        self._test_upload_workers: list[_TestUploadWorker] = []
         self._build()
         self.refresh()
 
@@ -172,7 +207,8 @@ class AccountsPage(QWidget):
         flags = QLabel(
             f"Cắt phần: {'Bật' if _flag(account.get('split_enabled'), True) else 'Tắt'}  ·  "
             f"Caption trên video: {'Bật' if _flag(account.get('overlay_enabled'), False) else 'Tắt'}  ·  "
-            f"Quyền đăng: {'Bật' if _flag(account.get('publish_enabled'), False) else 'Tắt'}"
+            f"Quyền đăng: {'Bật' if _flag(account.get('publish_enabled'), False) else 'Tắt'}  ·  "
+            f"Chuông: {'Bật' if _flag(account.get('bell_enabled'), True) else 'Tắt'}"
         )
         flags.setObjectName("muted")
         layout.addWidget(flags)
@@ -188,6 +224,13 @@ class AccountsPage(QWidget):
         link.setToolTip("Dán link YouTube để tải và xử lý video vào đúng thư mục của tài khoản này.")
         link.clicked.connect(lambda _=False, a=account: self._queue_video_link(a))
         controls.addWidget(link)
+        test_upload = QPushButton("Test đăng video")
+        test_upload.setToolTip(
+            "Chạy thử luồng đăng TikTok với một file có sẵn. Mặc định dừng "
+            "trước khi bấm đăng và đóng profile.")
+        test_upload.clicked.connect(
+            lambda _=False, a=account: self._test_upload(a))
+        controls.addWidget(test_upload)
         edit = QPushButton("Sửa")
         edit.clicked.connect(lambda _=False, a=account: self._edit_account(a))
         controls.addWidget(edit)
@@ -245,6 +288,7 @@ class AccountsPage(QWidget):
             values["caption_text"],
             values["output_dir"],
             values["notification_sound"],
+            values["bell_enabled"],
             values["split_enabled"],
             values["overlay_enabled"],
             values["background_path"],
@@ -255,6 +299,7 @@ class AccountsPage(QWidget):
             values["ai_system_prompt"],
             values["trim_start_seconds"],
             values["trim_end_seconds"],
+            values["caption_hashtags_only"],
         )
 
     def _clone_account(self, account: dict) -> None:
@@ -298,6 +343,7 @@ class AccountsPage(QWidget):
             values["caption_text"],
             values["output_dir"],
             values["notification_sound"],
+            values["bell_enabled"],
             values["split_enabled"],
             values["overlay_enabled"],
             values["background_path"],
@@ -309,6 +355,7 @@ class AccountsPage(QWidget):
             values["region"],
             values["trim_start_seconds"],
             values["trim_end_seconds"],
+            values["caption_hashtags_only"],
         )
         self.refresh()
         show_toast(self, f"Đã cập nhật tài khoản {values['name']}.", "success")
@@ -344,6 +391,43 @@ class AccountsPage(QWidget):
     @Slot(str)
     def _video_link_failed(self, message: str) -> None:
         show_toast(self, message, "error")
+
+    def _test_upload(self, account: dict) -> None:
+        dialog = TestUploadDialog(account, self)
+        if dialog.exec() != TestUploadDialog.Accepted:
+            return
+        worker = _TestUploadWorker(
+            self.application.database, self.application.settings,
+            account, dialog.values())
+        worker.signals.finished.connect(self._test_upload_finished)
+        worker.signals.failed.connect(self._test_upload_failed)
+        self._test_upload_workers.append(worker)
+        show_toast(
+            self,
+            f"Đang chạy test đăng video cho {account['name']}. "
+            "Xem chi tiết ở trang Nhật ký.",
+            "info", 5000)
+        QThreadPool.globalInstance().start(worker)
+
+    @Slot(str, bool)
+    def _test_upload_finished(self, account_name: str, published: bool) -> None:
+        show_toast(
+            self,
+            ("Test đăng video hoàn tất: đã bấm đăng cho "
+             if published else
+             "Test đăng video hoàn tất: video đã xử lý xong, nút Đăng active; "
+             "dừng trước bấm đăng cho ")
+            + account_name,
+            "success", 6000)
+        self.refresh()
+
+    @Slot(str)
+    def _test_upload_failed(self, message: str) -> None:
+        show_toast(
+            self,
+            f"Test đăng video lỗi: {message}\n"
+            "Xem chi tiết trong trang Nhật ký.",
+            "error", 15000)
 
     def _toggle_account(self, account: dict) -> None:
         self.repository.set_account_active(int(account["id"]), not bool(account["active"]))

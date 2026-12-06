@@ -2,5 +2,6 @@
 
 from .account_dialog import AccountDialog
 from .channel_dialog import ChannelDialog
+from .test_upload_dialog import TestUploadDialog
 
-__all__ = ["AccountDialog", "ChannelDialog"]
+__all__ = ["AccountDialog", "ChannelDialog", "TestUploadDialog"]

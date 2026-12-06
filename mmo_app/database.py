@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -7,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 
 class Database:
@@ -34,6 +36,31 @@ class Database:
         schema = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
         with self.connect() as connection:
             connection.executescript(schema)
+            source_table = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='channel_route_sources'"
+            ).fetchone()
+            if source_table and "UNIQUE(channel_id)" in str(source_table["sql"]):
+                # Sharing one YouTube channel between several TikTok accounts
+                # needs one source row per account; the old table allowed only
+                # one row per channel. Rebuild in one transaction so an app
+                # shutdown mid-migration cannot strand the route rows.
+                create_sql = re.search(
+                    r"CREATE TABLE IF NOT EXISTS channel_route_sources\b.*?;",
+                    schema, re.S,
+                ).group(0)
+                columns = (
+                    "route_id,channel_id,source_url,segment_seconds,zoom_percent,"
+                    "speed,background_path,video_type,skip_hours,post_weekdays,"
+                    "follow_account,zoom_width_percent,zoom_height_percent,"
+                    "trim_start_seconds,trim_end_seconds")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "ALTER TABLE channel_route_sources RENAME TO channel_route_sources_old")
+                connection.execute(create_sql)
+                connection.execute(
+                    f"INSERT INTO channel_route_sources({columns}) "
+                    f"SELECT {columns} FROM channel_route_sources_old")
+                connection.execute("DROP TABLE channel_route_sources_old")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(channels)")}
             additions = {
                 "subscription_status": "TEXT NOT NULL DEFAULT 'not_subscribed'",
@@ -49,6 +76,9 @@ class Database:
             if "caption" not in media_columns:
                 connection.execute(
                     "ALTER TABLE media_items ADD COLUMN caption TEXT NOT NULL DEFAULT ''")
+            if "upload_account_id" not in media_columns:
+                connection.execute(
+                    "ALTER TABLE media_items ADD COLUMN upload_account_id INTEGER")
             account_columns = {row["name"] for row in connection.execute("PRAGMA table_info(tiktok_accounts)")}
             account_additions = {
                 "mode": "TEXT NOT NULL DEFAULT 'cdp'",
@@ -66,8 +96,10 @@ class Database:
                 "zoom_height_percent": "INTEGER NOT NULL DEFAULT 100",
                 "caption_mode": "TEXT NOT NULL DEFAULT 'fixed'",
                 "caption_text": "TEXT NOT NULL DEFAULT ''",
+                "caption_hashtags_only": "INTEGER NOT NULL DEFAULT 0",
                 "output_dir": "TEXT NOT NULL DEFAULT ''",
                 "notification_sound": "TEXT NOT NULL DEFAULT ''",
+                "bell_enabled": "INTEGER NOT NULL DEFAULT 1",
                 "split_enabled": "INTEGER",
                 "overlay_enabled": "INTEGER",
                 "background_path": "TEXT NOT NULL DEFAULT ''",
@@ -153,6 +185,92 @@ class Database:
                 "SELECT id FROM jobs WHERE idempotency_key=?", (idempotency_key,)
             ).fetchone()
             return int(row["id"])
+
+    def requeue_upload_task(self, task_id: int) -> bool:
+        """Queue the upload job of a task again, creating it if it is missing."""
+        key = f"upload:{task_id}"
+        now = utc_now()
+        with self.connect() as connection:
+            task = connection.execute(
+                "SELECT media_item_id FROM upload_tasks WHERE id=?", (task_id,)
+            ).fetchone()
+            if not task:
+                return False
+            connection.execute(
+                """INSERT OR IGNORE INTO jobs(kind, media_item_id, idempotency_key, payload)
+                   VALUES ('upload', ?, ?, ?)""",
+                (task["media_item_id"], key, json.dumps({"task_id": task_id})),
+            )
+            cursor = connection.execute(
+                """UPDATE jobs SET status='queued', attempts=0, error_message=NULL,
+                   lease_owner=NULL, lease_expires_at=NULL, available_at=?, updated_at=?
+                   WHERE idempotency_key=? AND status <> 'queued'""",
+                (now, now, key),
+            )
+            return cursor.rowcount > 0
+
+    def hold_unfinished_jobs(self) -> int:
+        """Keep every unfinished job out of the pipeline when Bắt đầu runs.
+
+        Nothing is auto-started from the state found at start time, no matter
+        which session queued it; every held job shows up in "Cần bạn xử lý"
+        on the dashboard so the user retries or cancels it explicitly. Jobs
+        created after the pipeline is running still execute normally.
+        """
+        upload_message = (
+            "Video chờ đăng; bấm Thử lại đăng trong Hàng đợi để đăng")
+        resume_message = (
+            "Job chờ sẵn; bấm Thử lại để chạy hoặc Bỏ qua để hủy")
+        now = utc_now()
+        with self.connect() as connection:
+            cursor = connection.execute(
+                """UPDATE jobs SET status='manual_action',
+                   error_message=CASE WHEN kind='upload' THEN ? ELSE ? END,
+                   lease_owner=NULL, lease_expires_at=NULL, updated_at=?
+                   WHERE status IN ('queued','leased','retry_wait')""",
+                (upload_message[:4000], resume_message[:4000], now))
+            return cursor.rowcount
+
+    def stop_video_uploads(self, media_item_id: int,
+                           exclude_job_id: int | None = None,
+                           reason: str = "") -> int:
+        """Cancel every remaining part of the video whose upload just failed.
+
+        Other videos keep queueing normally; the whole video waits for the
+        user to press "Thử lại đăng" again.
+        """
+        message = (
+            "Video lỗi upload; đã hủy các phần còn lại của video"
+            + (f": {reason[:1000]}" if reason else "")
+            + "; kiểm tra Nhật ký rồi bấm Thử lại đăng để đăng lại"
+        )[:4000]
+        now = utc_now()
+        with self.connect() as connection:
+            rows = connection.execute(
+                """SELECT id FROM jobs WHERE kind='upload'
+                   AND media_item_id=?
+                   AND id != COALESCE(?, -1)
+                   AND status IN ('queued','leased','retry_wait')""",
+                (media_item_id, exclude_job_id),
+            ).fetchall()
+            if not rows:
+                return 0
+            ids = [int(row["id"]) for row in rows]
+            placeholders = ",".join("?" for _ in ids)
+            connection.execute(
+                f"""UPDATE jobs SET status='cancelled', error_message=?,
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=?
+                    WHERE id IN ({placeholders})""",
+                (message, now, *ids))
+            connection.execute(
+                """UPDATE upload_tasks SET status='cancelled'
+                   WHERE media_item_id=? AND status='pending'""",
+                (media_item_id,))
+            connection.executemany(
+                """INSERT INTO job_events(job_id,level,message,created_at)
+                   VALUES (?,'WARNING',?,?)""",
+                [(job_id, message, now) for job_id in ids])
+            return len(ids)
 
     def claim(self, worker: str, kinds: tuple[str, ...], lease_seconds: int = 1800):
         if not kinds:

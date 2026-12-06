@@ -223,9 +223,9 @@ class SkipHoursEditor(QWidget):
 
         self._rows: list[_SkipHourRow] = []
         self.setToolTip(
-            "Video YouTube đăng trong các khung giờ này (UTC+7) sẽ bị bỏ qua, "
-            "không tải. Khung qua nửa đêm như 22:00-06:00 tính từ 22:00 hôm "
-            "nay đến 06:00 hôm sau.")
+            "Video nhận được (WebSub/thông báo) trong các khung giờ này "
+            "(UTC+7) sẽ bị bỏ qua, không tải. Khung qua nửa đêm như "
+            "22:00-06:00 tính từ 22:00 hôm nay đến 06:00 hôm sau.")
         self._sync_state()
 
     def set_hours(self, raw: str) -> None:
@@ -320,14 +320,14 @@ class WeekdayPicker(QWidget):
         self._boxes: list[QCheckBox] = []
         for index, (short, full) in enumerate(zip(self.SHORT_LABELS, WEEKDAY_NAMES)):
             box = QCheckBox(short)
-            box.setToolTip(f"Chỉ nhận video YouTube đăng vào {full}")
-            box.setAccessibleName(f"Nhận video đăng {full}")
+            box.setToolTip(f"Chỉ nhận video nhận được vào {full}")
+            box.setAccessibleName(f"Nhận video nhận được {full}")
             layout.addWidget(box)
             self._boxes.append(box)
         layout.addStretch()
         self.setToolTip(
             "Tích các thứ được nhận video; bỏ trống = nhận mọi ngày. "
-            "Ngày tính theo giờ đăng YouTube (UTC+7).")
+            "Ngày tính theo giờ nhận video (UTC+7).")
 
     def set_days(self, raw: str) -> None:
         try:
@@ -394,7 +394,7 @@ class ChannelDialog(QDialog):
         form.addRow("Khung giờ bỏ qua", self.skip_hours)
 
         self.post_weekdays = WeekdayPicker()
-        form.addRow("Đăng thứ trong tuần", self.post_weekdays)
+        form.addRow("Nhận video thứ trong tuần", self.post_weekdays)
 
         self.follow_account = QCheckBox("Theo tài khoản TikTok")
         self.follow_account.setToolTip(

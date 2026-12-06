@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import threading
 import time
 import urllib.parse
@@ -96,15 +97,31 @@ class WebSubService:
             def log_message(self, pattern, *args):
                 LOGGER.info("WebSub HTTP: " + pattern, *args)
 
-        self.server = ThreadingHTTPServer((self.settings.webhook_host, self.settings.webhook_port), Handler)
+        self.server = self._bind(Handler)
         self.server.daemon_threads = True
         self.thread = threading.Thread(target=self.server.serve_forever, name="websub-server", daemon=True)
         self.thread.start()
-        LOGGER.info("WebSub callback listening on http://%s:%s/webhook", self.settings.webhook_host, self.settings.webhook_port)
+        LOGGER.info("WebSub callback listening on http://%s:%s/webhook", self.settings.webhook_host, self.port)
         self._event(
             "info",
-            f"WebSub đang lắng nghe tại http://{self.settings.webhook_host}:{self.settings.webhook_port}/webhook; callback public: {self.callback_url if self.settings.websub_public_domain else 'chưa cấu hình'}",
+            f"WebSub đang lắng nghe tại http://{self.settings.webhook_host}:{self.port}/webhook; callback public: {self.callback_url if self.settings.websub_public_domain else 'chưa cấu hình'}",
         )
+
+    def _bind(self, handler) -> ThreadingHTTPServer:
+        host = self.settings.webhook_host
+        if not self.settings.webhook_random_port:
+            return ThreadingHTTPServer((host, self.settings.webhook_port), handler)
+        for _ in range(20):
+            try:
+                return ThreadingHTTPServer(
+                    (host, random.randint(49152, 65535)), handler)
+            except OSError:
+                continue
+        raise OSError("Không tìm được port ngẫu nhiên trống cho WebSub")
+
+    @property
+    def port(self) -> int:
+        return self.server.server_address[1] if self.server else self.settings.webhook_port
 
     def stop(self) -> None:
         if self.server:
