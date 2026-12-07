@@ -83,6 +83,10 @@ class Settings:
     ai_api_key: str = ""
     ai_model: str = ""
     ai_system_prompt: str = ""
+    ai_system_prompts: dict[str, str] = field(default_factory=dict)
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
+    telegram_enabled_at: str = ""
 
     @property
     def database_path(self) -> Path:

@@ -22,7 +22,8 @@ class TableSorter:
     """Click a header to sort the whole list before pagination.
 
     Starts without an indicator so each page keeps its current SQL order
-    until the user clicks a column.
+    until the user clicks a column. Each column cycles through ascending,
+    descending, then no sort (back to the page's own order).
     """
 
     def __init__(self, table, text_for: Callable[[dict, int], Any],
@@ -37,16 +38,21 @@ class TableSorter:
         header.sectionClicked.connect(self.sort_by)
 
     def sort_by(self, column: int) -> None:
-        if column == self.column:
-            self.order = (
-                Qt.DescendingOrder if self.order == Qt.AscendingOrder
-                else Qt.AscendingOrder)
-        else:
+        if column != self.column:
             self.column = column
             self.order = Qt.AscendingOrder
+            shown = True
+        elif self.order == Qt.AscendingOrder:
+            self.order = Qt.DescendingOrder
+            shown = True
+        else:
+            # Third click clears the sort and returns to the page's own order.
+            self.column = -1
+            shown = False
         header = self.table.horizontalHeader()
-        header.setSortIndicatorShown(True)
-        header.setSortIndicator(self.column, self.order)
+        header.setSortIndicatorShown(shown)
+        if shown:
+            header.setSortIndicator(self.column, self.order)
         self.on_sorted()
 
     def apply(self, rows: list[dict]) -> list[dict]:

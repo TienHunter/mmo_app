@@ -4,6 +4,8 @@ import sys
 import threading
 from pathlib import Path
 
+import shiboken6
+
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
@@ -50,6 +52,19 @@ def clamp_window_geometry(size: QSize, position: QPoint | None,
             available.left() + (available.width() - size.width()) // 2,
             available.top() + (available.height() - size.height()) // 2)
     return size, position
+
+
+class _PageStack(QStackedWidget):
+    """Page stack that only contributes page height to the splitter.
+
+    QStackedLayout reports the widest page minimum, which is far wider than the
+    window and stops the activity splitter from moving; pages clip instead.
+    """
+
+    def minimumSizeHint(self) -> QSize:  # type: ignore[override]
+        page = self.currentWidget()
+        height = page.minimumSizeHint().height() if page is not None else 0
+        return QSize(0, height)
 
 
 class MainWindow(QMainWindow):
@@ -147,7 +162,7 @@ class MainWindow(QMainWindow):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
         content_layout.addWidget(self._build_topbar())
-        self.stack = QStackedWidget()
+        self.stack = _PageStack()
         self.dashboard = DashboardPage(
             self.application, self._start_pipeline, self._pause_pipeline,
             self._kill_running_jobs, self._navigate)
@@ -540,10 +555,9 @@ class _WheelValueGuard(QObject):
     """Prevent the mouse wheel from changing spin boxes and combo boxes."""
 
     def eventFilter(self, obj, event) -> bool:
-        if event.type() == QEvent.Wheel and isinstance(
-                obj, (QAbstractSpinBox, QComboBox)):
-            return True
-        return False
+        if event.type() != QEvent.Wheel or not shiboken6.isValid(obj):
+            return False
+        return isinstance(obj, (QAbstractSpinBox, QComboBox))
 
 
 def run() -> None:

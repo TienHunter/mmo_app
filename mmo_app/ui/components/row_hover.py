@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shiboken6
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QBrush, QColor, QPalette
 
@@ -10,6 +11,9 @@ class _RowHoverFilter(QObject):
         self.view = view
 
     def eventFilter(self, obj, event) -> bool:
+        # Events can still arrive while the app tears the table down.
+        if not shiboken6.isValid(obj) or not shiboken6.isValid(self.view):
+            return False
         if event.type() == QEvent.MouseMove:
             index = self.view.indexAt(event.position().toPoint())
             row = index.row() if index.isValid() else -1

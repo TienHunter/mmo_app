@@ -374,6 +374,7 @@ class UIRepository:
         trim_start_seconds: int = 0,
         trim_end_seconds: int = 0,
         caption_hashtags_only: bool = False,
+        tiktok_url: str = "",
     ) -> int:
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -385,8 +386,8 @@ class UIRepository:
                      bell_enabled,
                      split_enabled,overlay_enabled,background_path,publish_enabled,
                      ai_api_url,ai_api_key,ai_model,ai_system_prompt,
-                     trim_start_seconds,trim_end_seconds)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     trim_start_seconds,trim_end_seconds,tiktok_url)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, 1 if caption_hashtags_only else 0,
@@ -395,7 +396,8 @@ class UIRepository:
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt,
-                 max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds))),
+                 max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
+                 str(tiktok_url or "").strip()),
             )
             return int(cursor.lastrowid)
 
@@ -435,6 +437,7 @@ class UIRepository:
         trim_start_seconds: int = 0,
         trim_end_seconds: int = 0,
         caption_hashtags_only: bool = False,
+        tiktok_url: str = "",
     ) -> None:
         with self.database.connect() as connection:
             connection.execute(
@@ -446,7 +449,7 @@ class UIRepository:
                        bell_enabled=?,
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
                        ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?,
-                       trim_start_seconds=?,trim_end_seconds=?
+                       trim_start_seconds=?,trim_end_seconds=?,tiktok_url=?
                    WHERE id=?""",
                 (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
@@ -457,6 +460,7 @@ class UIRepository:
                  background_path, _optional_flag(publish_enabled),
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt, region,
                  max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
+                 str(tiktok_url or "").strip(),
                  account_id),
             )
 

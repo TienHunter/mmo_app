@@ -29,9 +29,11 @@ Trước khi sửa code, đọc `TRANG_THAI_DU_AN.md`. Spec chi tiết nằm ở
   Notification (chỉ kênh đang theo dõi, dedupe với WebSub). Không thêm lại RSS fallback.
 - WebSub chỉ có một scheduler renew; `renew_due()` có lock và chống gửi trùng.
   Không tạo thêm luồng renew song song.
-- Caption cố định + AI (URL/key/model/system prompt) cấu hình chung ở Settings.
-  Tài khoản chỉ chọn nguồn caption (`Theo Cài đặt chung` / `fixed` / `ai`) và
-  hashtag. Caption AI sinh một lần khi bắt đầu process, trước khi render.
+- Caption cố định + AI (URL/key/model) cấu hình chung ở Settings. System prompt
+  chọn theo Region của tài khoản qua `ai_system_prompts` (map ISO-2 → prompt);
+  `ai_system_prompt` là fallback chung. Tài khoản chỉ chọn nguồn caption
+  (`Theo Cài đặt chung` / `fixed` / `ai`) và hashtag. Caption AI sinh một lần
+  khi bắt đầu process, trước khi render.
 - Encoder CUDA: không chain hai `scale_cuda` (build ffmpeg hiện tại cho frame
   xanh). Zoom >100 hoặc zoom rộng/cao lệch phải `hwdownload` → crop/pad CPU →
   `hwupload_cuda`. GPU lỗi thì fallback `libx264`.

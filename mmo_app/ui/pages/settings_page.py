@@ -3,16 +3,18 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -22,6 +24,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
+from ...database import utc_now
+from ...regions import COUNTRIES, region_display
 from ...services import GpmLoginClient, save_gpm_profiles_cache
 from ...settings import DEFAULT_GPM_API_URL
 from ..components import show_toast
@@ -85,6 +89,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_split())
         layout.addWidget(self._build_tracking())
         layout.addWidget(self._build_caption())
+        layout.addWidget(self._build_telegram())
         layout.addWidget(self._build_gpm())
         layout.addWidget(self._build_system())
         layout.addStretch()
@@ -273,7 +278,26 @@ class SettingsPage(QWidget):
         self.ai_system_prompt.setPlaceholderText(
             "Bạn là trợ lý viết caption TikTok. Trả về caption hoàn chỉnh, có thể kèm hashtag.")
         self.ai_system_prompt.setFixedHeight(80)
-        form.addRow("AI System prompt", self.ai_system_prompt)
+        form.addRow("AI System prompt mặc định", self.ai_system_prompt)
+        self.region_prompts_box = QWidget()
+        region_box = QVBoxLayout(self.region_prompts_box)
+        region_box.setContentsMargins(0, 0, 0, 0)
+        region_box.setSpacing(8)
+        self.region_prompt_rows_layout = QVBoxLayout()
+        self.region_prompt_rows_layout.setSpacing(8)
+        region_box.addLayout(self.region_prompt_rows_layout)
+        add_region = QPushButton("+ Thêm thị trường")
+        add_region.clicked.connect(lambda: self._add_region_prompt_row("", ""))
+        region_box.addWidget(add_region)
+        self._region_prompt_rows: list[dict] = []
+        form.addRow("Prompt theo thị trường", self.region_prompts_box)
+        region_hint = QLabel(
+            "Tài khoản TikTok dùng Region để chọn prompt theo thị trường. "
+            "Để trống prompt = thị trường đó dùng prompt mặc định."
+        )
+        region_hint.setWordWrap(True)
+        region_hint.setObjectName("muted")
+        form.addRow("", region_hint)
         hint = QLabel(
             "Tài khoản TikTok chọn nguồn caption; caption cố định và cấu hình AI "
             "dùng chung ở đây. Tài khoản để trống nguồn caption sẽ theo mặc định này."
@@ -283,11 +307,140 @@ class SettingsPage(QWidget):
         form.addRow("", hint)
         return card
 
+    def _build_telegram(self) -> QFrame:
+        card, form = self._section("Thông báo Telegram")
+        self.telegram_bot_token = QLineEdit()
+        self.telegram_bot_token.setEchoMode(QLineEdit.EchoMode.Password)
+        self.telegram_bot_token.setPlaceholderText("123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ")
+        form.addRow("Bot token", self.telegram_bot_token)
+        self.telegram_chat_id = QLineEdit()
+        self.telegram_chat_id.setPlaceholderText("Chat ID hoặc @ten_channel")
+        form.addRow("Chat ID", self.telegram_chat_id)
+        telegram_hint = QLabel(
+            "Chỉ tính video đăng sau khi lưu cấu hình này. Gửi tin "
+            "\"Thông báo đã đăng\" khi đủ phần của một video, sau 2 giờ 15 phút "
+            "gửi \"Thông báo kiểm tra\". Tạm dừng app thì ngừng gửi. Để trống để tắt."
+        )
+        telegram_hint.setWordWrap(True)
+        telegram_hint.setObjectName("muted")
+        form.addRow("", telegram_hint)
+        return card
+
+    def _add_region_prompt_row(self, code: str = "", prompt: str = "") -> None:
+        row = QFrame()
+        row_layout = QVBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(4)
+        header = QHBoxLayout()
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.NoInsert)
+        combo.setMaxVisibleItems(12)
+        combo.addItem("Chọn thị trường", "")
+        for country_code, name in COUNTRIES:
+            combo.addItem(region_display(country_code, name), country_code)
+        completer = QCompleter(combo.model(), combo)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCompletionMode(QCompleter.PopupCompletion)
+        combo.setCompleter(completer)
+        if combo.lineEdit():
+            combo.lineEdit().setPlaceholderText(
+                "Tìm theo mã hoặc tên quốc gia")
+        header.addWidget(combo, 1)
+        delete = QPushButton("Xoá")
+        delete.setObjectName("dangerButton")
+        delete.clicked.connect(lambda: self._remove_region_prompt_row(row))
+        header.addWidget(delete)
+        row_layout.addLayout(header)
+        editor = QPlainTextEdit()
+        editor.setPlaceholderText("Prompt riêng cho thị trường này...")
+        editor.setFixedHeight(80)
+        row_layout.addWidget(editor)
+        self.region_prompt_rows_layout.addWidget(row)
+        entry = {"row": row, "combo": combo, "editor": editor}
+        self._region_prompt_rows.append(entry)
+        if code:
+            index = combo.findData(code.upper())
+            if index >= 0:
+                combo.setCurrentIndex(index)
+            else:
+                combo.setEditText(code.upper())
+        if prompt:
+            editor.setPlainText(prompt)
+
+    def _remove_region_prompt_row(self, row: QFrame) -> None:
+        entry = next(
+            (item for item in self._region_prompt_rows
+             if item["row"] is row), None)
+        if entry is None:
+            return
+        if entry["editor"].toPlainText().strip():
+            answer = QMessageBox.question(
+                self,
+                "Xoá prompt thị trường",
+                "Xoá prompt đang nhập cho thị trường này?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._region_prompt_rows.remove(entry)
+        row.setParent(None)
+        row.deleteLater()
+
+    def _set_region_prompts(self, prompts: dict) -> None:
+        for entry in list(self._region_prompt_rows):
+            entry["row"].setParent(None)
+            entry["row"].deleteLater()
+        self._region_prompt_rows.clear()
+        order = {code: index for index, (code, _name) in enumerate(COUNTRIES)}
+        for code in sorted(
+                prompts,
+                key=lambda value: (order.get(value, len(order)), value)):
+            prompt = str(prompts.get(code) or "").strip()
+            if prompt:
+                self._add_region_prompt_row(code, prompt)
+
+    @staticmethod
+    def _region_prompt_code(combo: QComboBox) -> str | None:
+        text = combo.currentText().strip()
+        if not text:
+            return None
+        index = combo.findText(text, Qt.MatchFixedString)
+        if index >= 0:
+            return str(combo.itemData(index) or "") or None
+        if len(text) == 2 and text.isalpha():
+            return text.upper()
+        needle = text.casefold()
+        matches = [
+            index for index in range(1, combo.count())
+            if needle in combo.itemText(index).casefold()
+        ]
+        if len(matches) == 1:
+            return str(combo.itemData(matches[0]) or "") or None
+        return None
+
+    def _collect_region_prompts(self) -> tuple[dict[str, str], str]:
+        prompts: dict[str, str] = {}
+        for entry in self._region_prompt_rows:
+            prompt = entry["editor"].toPlainText().strip()
+            if not prompt:
+                continue
+            code = self._region_prompt_code(entry["combo"])
+            if code is None:
+                return {}, (
+                    "Chọn thị trường cho dòng prompt hoặc xoá text của dòng đó.")
+            if code in prompts:
+                return {}, (
+                    f"Thị trường {code} bị lặp; mỗi thị trường chỉ một prompt.")
+            prompts[code] = prompt
+        return prompts, ""
+
     def _sync_caption_fields(self) -> None:
         is_fixed = self.caption_mode.currentData() == "fixed"
         self.caption_text.setEnabled(is_fixed)
         for widget in (self.ai_api_url, self.ai_api_key, self.ai_model, self.ai_system_prompt):
             widget.setEnabled(not is_fixed)
+        self.region_prompts_box.setEnabled(not is_fixed)
 
     def _build_gpm(self) -> QFrame:
         card, form = self._section("GPM profile")
@@ -609,6 +762,10 @@ class SettingsPage(QWidget):
         self.ai_api_key.setText(s.ai_api_key)
         self.ai_model.setText(s.ai_model)
         self.ai_system_prompt.setPlainText(s.ai_system_prompt)
+        self.telegram_bot_token.setText(s.telegram_bot_token)
+        self.telegram_chat_id.setText(s.telegram_chat_id)
+        self._set_region_prompts(
+            getattr(s, "ai_system_prompts", None) or {})
         self._sync_caption_fields()
         self.video_encoder.setCurrentIndex(max(0, self.video_encoder.findData(s.video_encoder)))
         self.gpm_exe_path.setText(s.gpm_exe_path)
@@ -622,9 +779,15 @@ class SettingsPage(QWidget):
 
     def _save(self) -> None:
         s = self.application.settings
+        previous_telegram = (
+            s.telegram_bot_token, s.telegram_chat_id)
         cookies_path = self.youtube_cookies.text().strip()
         if cookies_path and not Path(cookies_path).is_file():
             show_toast(self, "Không tìm thấy file cookie YouTube.", "error")
+            return
+        region_prompts, region_error = self._collect_region_prompts()
+        if region_error:
+            show_toast(self, region_error, "error")
             return
         websub_changed = (
             s.public_domain != self.public_domain.text().strip()
@@ -656,6 +819,15 @@ class SettingsPage(QWidget):
         s.ai_api_key = self.ai_api_key.text().strip()
         s.ai_model = self.ai_model.text().strip()
         s.ai_system_prompt = self.ai_system_prompt.toPlainText().strip()
+        s.telegram_bot_token = self.telegram_bot_token.text().strip()
+        s.telegram_chat_id = self.telegram_chat_id.text().strip()
+        telegram_changed = (
+            previous_telegram != (s.telegram_bot_token, s.telegram_chat_id))
+        if telegram_changed:
+            s.telegram_enabled_at = (
+                utc_now() if self.application.telegram.configured else "")
+            self.application.telegram.forget_pending()
+        s.ai_system_prompts = region_prompts
         s.video_encoder = self.video_encoder.currentData()
         s.gpm_exe_path = self.gpm_exe_path.text().strip()
         api_url = self.gpm_api_url.text().strip() or DEFAULT_GPM_API_URL
@@ -670,6 +842,9 @@ class SettingsPage(QWidget):
         s.save()
         self.application.refresh_binary_update_schedule()
         self.application.refresh_youtube_notification_watch()
+        self.application.refresh_telegram()
+        if telegram_changed and self.application.telegram.configured:
+            self.application.telegram.send_test()
         if websub_changed and self.application.started:
             self.application.restart_websub()
         show_toast(self, "Đã lưu cài đặt.", "success")

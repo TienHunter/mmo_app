@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 from zipfile import ZipFile
 
-from PySide6.QtCore import QPoint, QRect, QSize
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
 
 from mmo_app.application import Application
 from mmo_app.database import Database
@@ -591,6 +591,49 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual(
             [100, 10, 2],
             [row["n"] for row in sort_rows(rows, 0, True, text)])
+
+    def test_table_sorter_third_click_clears_sort(self):
+        from mmo_app.ui.components.table_sort import TableSorter
+
+        class Signal:
+            def connect(self, callback):
+                self.callback = callback
+
+        class Header:
+            def __init__(self):
+                self.sectionClicked = Signal()
+                self.shown = None
+
+            def setSectionsClickable(self, _value):
+                pass
+
+            def setSortIndicatorShown(self, value):
+                self.shown = value
+
+            def setSortIndicator(self, _column, _order):
+                pass
+
+        class Table:
+            def __init__(self):
+                self.header = Header()
+
+            def horizontalHeader(self):
+                return self.header
+
+        table = Table()
+        sorter = TableSorter(table, lambda row, column: row[column])
+        rows = [{"n": 2}, {"n": 10}]
+        sorter.sort_by(0)
+        self.assertEqual(0, sorter.column)
+        self.assertEqual(Qt.AscendingOrder, sorter.order)
+        self.assertTrue(table.header.shown)
+        sorter.sort_by(0)
+        self.assertEqual(Qt.DescendingOrder, sorter.order)
+        self.assertTrue(table.header.shown)
+        sorter.sort_by(0)
+        self.assertEqual(-1, sorter.column)
+        self.assertFalse(table.header.shown)
+        self.assertIs(rows, sorter.apply(rows))
 
     def test_download_skips_video_when_channel_filter_does_not_match(self):
         extract_calls = []
@@ -1167,41 +1210,6 @@ class PipelineDatabaseTests(unittest.TestCase):
                 FakeContext([upload, closed, content])))
         self.assertIsNone(
             UploadHandler._find_tiktok_content_page(FakeContext([upload])))
-
-    def test_duplicate_check_reuses_the_open_content_tab(self):
-        class FakePage:
-            def __init__(self):
-                self.url = "https://www.tiktok.com/tiktokstudio/content"
-                self.closed = False
-                self.navigated = False
-
-            def is_closed(self) -> bool:
-                return self.closed
-
-            def goto(self, *_args, **_kwargs) -> None:
-                self.navigated = True
-
-            def close(self) -> None:
-                self.closed = True
-
-            def locator(self, _selector):
-                class Locator:
-                    def count(self) -> int:
-                        return 1
-
-                    def nth(self, _index):
-                        return self
-
-                    def inner_text(self, timeout=None) -> str:
-                        return "My Title (2) #tag"
-                return Locator()
-
-        page = FakePage()
-        matched = UploadHandler._recent_post_matches_caption(
-            object(), "My Title (2)\n#tag", page=page)
-        self.assertTrue(matched)
-        self.assertFalse(page.closed)
-        self.assertFalse(page.navigated)
 
     def test_average_part_duration_caps_total_and_drops_tail(self):
         self.settings.split_enabled = True
@@ -3061,6 +3069,21 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
         self.settings.ai_model = ""
         self.assertEqual("account-model", handler._ai_value(account, "ai_model"))
 
+    def test_ai_system_prompt_uses_account_region_then_global(self):
+        self.settings.ai_system_prompt = "global prompt"
+        self.settings.ai_system_prompts = {"FR": "french prompt"}
+        handler = ProcessHandler(self.db, self.settings)
+        self.assertEqual(
+            "french prompt", handler._system_prompt_for({"region": "fr"}))
+        self.assertEqual(
+            "global prompt", handler._system_prompt_for({"region": "MX"}))
+        self.assertEqual(
+            "global prompt", handler._system_prompt_for({"region": ""}))
+        self.settings.ai_system_prompt = ""
+        self.assertEqual(
+            "Bạn là trợ lý viết caption TikTok. Trả về caption hoàn chỉnh, có thể kèm hashtag.",
+            handler._system_prompt_for(None))
+
     def test_account_without_caption_source_uses_global_caption(self):
         self.settings.caption_mode = "fixed"
         self.settings.caption_text = "Global caption"
@@ -4303,46 +4326,21 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
             UploadHandler._confirm_tiktok_post_if_needed(FakePage(), timeout=100))
         self.assertEqual([], clicked)
 
-    def test_tiktok_publish_result_accepts_success_toast(self):
-        class Alert:
-            @property
-            def first(self):
-                return self
-
-            def inner_text(self, timeout=None):
-                return "Video published successfully"
-
+    def test_tiktok_post_dialog_returns_when_no_dialog(self):
         class Missing:
             @property
             def first(self):
                 return self
 
-            def inner_text(self, timeout=None):
+            def wait_for(self, **kwargs):
                 raise RuntimeError("missing")
 
-        class FakePage:
-            url = "https://www.tiktok.com/tiktokstudio/content"
-
-            def locator(self, selector):
-                return Alert() if selector == '[role="alert"]' else Missing()
-
-            def wait_for_timeout(self, milliseconds):
-                pass
-
-        UploadHandler._wait_for_tiktok_publish_result(
-            FakePage(), object(), "Demo title (1)\n#tag", None, timeout=1_000)
-
-    def test_tiktok_publish_result_without_signal_counts_as_posted(self):
-        class Missing:
-            @property
-            def first(self):
-                return self
-
-            def inner_text(self, timeout=None):
-                raise RuntimeError("missing")
+            def is_visible(self, timeout=None):
+                return False
 
         class FakePage:
-            url = "about:blank"
+            def get_by_role(self, role, name):
+                return Missing()
 
             def locator(self, selector):
                 return Missing()
@@ -4350,45 +4348,7 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
             def wait_for_timeout(self, milliseconds):
                 pass
 
-        warnings = []
-        UploadHandler._wait_for_tiktok_publish_result(
-            FakePage(), object(), "Demo title (1)\n#tag", None, timeout=300,
-            warn=warnings.append)
-        self.assertTrue(any("coi như đã đăng" in text for text in warnings))
-
-    def test_tiktok_publish_result_raises_on_crash(self):
-        class Body:
-            @property
-            def first(self):
-                return self
-
-            def inner_text(self, timeout=None):
-                return "Aw, Snap! Something went wrong"
-
-        class FakePage:
-            url = "https://www.tiktok.com/tiktokstudio/upload"
-
-            def locator(self, selector):
-                return Body()
-
-            def wait_for_timeout(self, milliseconds):
-                pass
-
-        with self.assertRaises(TikTokBrowserOutOfMemory):
-            UploadHandler._wait_for_tiktok_publish_result(
-                FakePage(), object(), "Demo title (1)\n#tag", None, timeout=1_000)
-
-    def test_tiktok_caption_match_key_skips_ambiguous_fixed_caption(self):
-        self.assertEqual(
-            "Demo title (2)",
-            UploadHandler._post_caption_match_key("Demo title (2)\n#review"),
-        )
-        self.assertEqual(
-            "Caption cố định (2)",
-            UploadHandler._post_caption_match_key("Caption cố định (2)"),
-        )
-        self.assertEqual(
-            "", UploadHandler._post_caption_match_key("Caption\n#tag (2)"))
+        UploadHandler._confirm_tiktok_post_dialog(FakePage(), timeout=100)
 
     def test_tiktok_region_match_is_case_insensitive_and_optional(self):
         self.assertTrue(UploadHandler._region_matches("", "US"))
@@ -4424,52 +4384,7 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
         self.assertFalse(
             UploadHandler._region_verified_recently("profile-region-test", "MX"))
 
-    def test_recent_post_matches_caption_for_duplicate_guard(self):
-        class Item:
-            def __init__(self, text):
-                self.text = text
-
-            def inner_text(self, timeout=None):
-                return self.text
-
-        class Items:
-            def __init__(self, text):
-                self.text = text
-
-            def count(self):
-                return 1
-
-            def nth(self, index):
-                return Item(self.text)
-
-        class FakePage:
-            def __init__(self, text):
-                self.text = text
-
-            def goto(self, *args, **kwargs):
-                pass
-
-            def locator(self, selector):
-                if selector == '[data-e2e="post-item"]':
-                    return Items(self.text)
-                raise RuntimeError("missing")
-
-            def close(self):
-                pass
-
-        class FakeContext:
-            def __init__(self, text):
-                self.text = text
-
-            def new_page(self):
-                return FakePage(self.text)
-
-        self.assertTrue(UploadHandler._recent_post_matches_caption(
-            FakeContext("Demo title (2) #review"), "Demo title (2)\n#review"))
-        self.assertFalse(UploadHandler._recent_post_matches_caption(
-            FakeContext("Another video (2)"), "Demo title (2)\n#review"))
-
-    def test_upload_passes_account_region_and_duplicate_guard(self):
+    def test_upload_passes_account_region_without_caption_duplicate_guard(self):
         self.settings.tiktok_publish_enabled = True
         with self.db.connect() as connection:
             media_id = connection.execute(
@@ -4498,7 +4413,7 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
             UploadHandler._start_gpm_profile = original_start
             UploadHandler._playwright_upload = original_upload
         self.assertEqual("mx", calls[0]["expected_region"])
-        self.assertTrue(calls[0]["check_existing"])
+        self.assertNotIn("check_existing", calls[0])
 
     def test_tiktok_set_file_uses_cdp_set_file_input_files(self):
         calls = []
@@ -4935,9 +4850,8 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url,skip_hours)
             ["Tiêu đề video", "#tik", " ", "#viral"], page.keyboard.inserted)
         self.assertEqual([], editor.typed)
         self.assertEqual(["#tik 450K", "#viral 9.1M"], clicks)
-        self.assertIn("TikTok: đã chọn hashtag #tik", logs)
-        self.assertIn("TikTok: đã chọn hashtag #viral", logs)
-        self.assertIn("TikTok: đã nhập caption và hashtag", logs)
+        self.assertIn("TikTok: đã nhập caption và hashtag (2/2 hashtag)", logs)
+        self.assertNotIn("TikTok: đã chọn hashtag #tik", logs)
 
     def test_tiktok_content_page_waits_for_load_event(self):
         class FakePage:

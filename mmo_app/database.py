@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 class Database:
@@ -81,6 +81,7 @@ class Database:
                     "ALTER TABLE media_items ADD COLUMN upload_account_id INTEGER")
             account_columns = {row["name"] for row in connection.execute("PRAGMA table_info(tiktok_accounts)")}
             account_additions = {
+                "tiktok_url": "TEXT NOT NULL DEFAULT ''",
                 "mode": "TEXT NOT NULL DEFAULT 'cdp'",
                 "endpoint": "TEXT",
                 "gpm_profile_id": "TEXT",

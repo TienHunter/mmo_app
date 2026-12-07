@@ -74,6 +74,12 @@ class AccountDialog(QDialog):
         self.name.setPlaceholderText("Ví dụ: TikTok Review Phim")
         account_form.addRow("Tên kênh TikTok", self.name)
 
+        self.tiktok_url = QLineEdit()
+        self.tiktok_url.setPlaceholderText("https://www.tiktok.com/@ten_kenh")
+        self.tiktok_url.setToolTip(
+            "Link kênh TikTok dùng trong tin nhắn báo đã đăng và nhắc kiểm tra.")
+        account_form.addRow("Link kênh TikTok", self.tiktok_url)
+
         self.gpm_profile_id = QComboBox()
         self.gpm_profile_id.setEditable(True)
         self.gpm_profile_id.setInsertPolicy(QComboBox.NoInsert)
@@ -239,6 +245,7 @@ class AccountDialog(QDialog):
 
         if account:
             self.name.setText(account.get("name") or "")
+            self.tiktok_url.setText(account.get("tiktok_url") or "")
             saved_profile = str(account.get("gpm_profile_id") or "").strip()
             profile_index = (
                 self.gpm_profile_id.findData(saved_profile)
@@ -354,6 +361,7 @@ class AccountDialog(QDialog):
     def values(self) -> dict:
         return {
             "name": self.name.text().strip(),
+            "tiktok_url": self.tiktok_url.text().strip(),
             "mode": "gpm",
             "endpoint": "",
             "gpm_profile_id": self._gpm_profile_value(),

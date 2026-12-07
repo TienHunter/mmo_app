@@ -2510,11 +2510,22 @@ class ProcessHandler:
                 return account_value
         return fallback
 
-    def _generate_caption(self, title: str, part: int = 1, account=None,
-                          total_parts: int = 1) -> str:
-        system_prompt = self._ai_value(account, "ai_system_prompt") or (
+    def _system_prompt_for(self, account) -> str:
+        region = ""
+        if account is not None and "region" in account.keys():
+            region = str(account["region"] or "").strip().upper()
+        prompts = getattr(self.settings, "ai_system_prompts", None) or {}
+        if region and isinstance(prompts, dict):
+            prompt = str(prompts.get(region) or "").strip()
+            if prompt:
+                return prompt
+        return self._ai_value(account, "ai_system_prompt") or (
             "Bạn là trợ lý viết caption TikTok. Trả về caption hoàn chỉnh, có thể kèm hashtag."
         )
+
+    def _generate_caption(self, title: str, part: int = 1, account=None,
+                          total_parts: int = 1) -> str:
+        system_prompt = self._system_prompt_for(account)
         user_prompt = title
         if total_parts > 1:
             user_prompt = f"{title} ({part})"
@@ -2603,22 +2614,6 @@ class UploadHandler:
         r"Opublikuj teraz|Şimdi paylaş|I-post ngay|I-post na|"
         r"今すぐ投稿|立即发布|지금 게시"
         r")$",
-        re.IGNORECASE,
-    )
-    TIKTOK_PUBLISH_SUCCESS_TEXT = re.compile(
-        r"("
-        r"successfully (posted|published|scheduled)|"
-        r"post (was )?(published|scheduled)|video (was )?published|"
-        r"đã đăng|đăng thành công|đã lên lịch|"
-        r"se ha publicado|publicado con éxito|programado|"
-        r"foi publicado|publicado com sucesso|agendado|"
-        r"publié|programmé|veröffentlicht|geplant|"
-        r"pubblicato|programmato|"
-        r"berhasil diunggah|dipublikasikan|dijadwalkan|diterbitkan|"
-        r"gepubliceerd|ingepland|opublikowano|zaplanowano|"
-        r"yayınlandı|planlandı|na-publish|naka-iskedyul|"
-        r"投稿しました|公開|予約|已发布|发布成功|已安排"
-        r")",
         re.IGNORECASE,
     )
     _account_locks: dict[int, threading.RLock] = {}
@@ -3219,7 +3214,6 @@ class UploadHandler:
             cdp_url,
             log=lambda message: self.db.event(job_id, "INFO", message),
             expected_region=str(task["region"] or ""),
-            check_existing=True,
             warn=lambda message: self.db.event(job_id, "WARNING", message),
             on_post_click=mark_posting,
             profile_id=str(task["gpm_profile_id"] or ""),
@@ -3278,7 +3272,6 @@ class UploadHandler:
     def _playwright_upload(path: Path, caption: str, cdp_url: str,
                            log: Callable[[str], None] | None = None,
                            expected_region: str = "",
-                           check_existing: bool = False,
                            warn: Callable[[str], None] | None = None,
                            publish: bool = True,
                            on_post_click: Callable[[], None] | None = None,
@@ -3324,12 +3317,6 @@ class UploadHandler:
                 else:
                     page = context.new_page()
                     emit("TikTok: đã mở tab upload mới để tránh giữ preview video cũ trong bộ nhớ")
-                # Check duplicates on the same tab so we don't open, close,
-                # then immediately reopen the content page.
-                if check_existing and UploadHandler._recent_post_matches_caption(
-                        context, caption, log=emit, warn=emit_warning, page=page):
-                    emit("TikTok: video đã có trên trang nội dung TikTok, bỏ qua đăng trùng")
-                    return
                 crash_state = UploadHandler._attach_tiktok_crash_monitor(page, log=emit)
                 keep_page = False
                 try:
@@ -3362,12 +3349,8 @@ class UploadHandler:
                     emit("TikTok: đang chờ ô caption/hashtag")
                     editor = UploadHandler._find_tiktok_caption_editor(
                         page, timeout=upload_timeout, crash_state=crash_state)
-                    emit(
-                        "TikTok: đã thấy ô caption, bắt đầu nhập hashtag trong khi TikTok xử lý video")
                     UploadHandler._human_click(page, editor)
                     UploadHandler._fill_tiktok_caption(page, editor, caption, log=emit)
-                    emit(
-                        "TikTok: đã nhập hashtag, đang chờ video xử lý xong hoặc nút Post sẵn sàng")
                     post = UploadHandler._find_tiktok_post_button(page)
                     UploadHandler._wait_for_tiktok_video_ready(
                         page, post, timeout=upload_timeout, log=emit, crash_state=crash_state)
@@ -3384,16 +3367,7 @@ class UploadHandler:
                     post_clicked = True
                     emit("TikTok: đang bấm Post")
                     UploadHandler._human_click(page, post)
-                    UploadHandler._wait_for_tiktok_publish_result(
-                        page,
-                        context,
-                        caption,
-                        post,
-                        timeout=upload_timeout,
-                        log=emit,
-                        warn=emit_warning,
-                        crash_state=crash_state,
-                    )
+                    UploadHandler._confirm_tiktok_post_dialog(page, log=emit)
                     emit("TikTok: đăng video hoàn tất")
                     # Keep the content tab so the next part reuses it; any
                     # other URL is released to free the upload preview.
@@ -3778,6 +3752,8 @@ class UploadHandler:
             emit("TikTok: không có nội dung caption để nhập")
             return
         pattern = re.compile(r"#[^\s#]+")
+        total_tags = len(pattern.findall(caption))
+        selected_tags = 0
         lines = caption.split("\n")
         for line_index, line in enumerate(lines):
             position = 0
@@ -3788,7 +3764,6 @@ class UploadHandler:
                     page.keyboard.insert_text(literal)
                 tag = match.group(0)
                 UploadHandler._move_caption_caret_to_end(editor)
-                emit(f"TikTok: đang nhập hashtag {tag}")
                 # Insert the whole hashtag at once, then take its suggestion.
                 page.keyboard.insert_text(tag)
                 selected = UploadHandler._select_hashtag_suggestion(page, tag)
@@ -3804,7 +3779,7 @@ class UploadHandler:
                     selected = UploadHandler._select_hashtag_suggestion(
                         page, tag)
                 if selected:
-                    emit(f"TikTok: đã chọn hashtag {tag}")
+                    selected_tags += 1
                 else:
                     emit(
                         f"TikTok: không thấy gợi ý khớp {tag}; giữ text đã nhập")
@@ -3821,7 +3796,9 @@ class UploadHandler:
             editor.press("Escape")
         except Exception:
             pass
-        emit("TikTok: đã nhập caption và hashtag")
+        emit(
+            "TikTok: đã nhập caption và hashtag"
+            + (f" ({selected_tags}/{total_tags} hashtag)" if total_tags else ""))
         UploadHandler._verify_tiktok_caption(editor, caption)
 
     @staticmethod
@@ -4348,155 +4325,22 @@ class UploadHandler:
             "Thử lại.")
 
     @staticmethod
-    def _post_caption_match_key(caption: str) -> str:
-        lines = [" ".join(line.split())
-                 for line in (caption or "").splitlines() if line.strip()]
-        if not lines:
-            return ""
-        first = lines[0]
-        if not re.search(r"\(\d+\)$", first):
-            if re.search(r"\(\d+\)$", lines[-1]):
-                # Fixed multi-line caption: the part marker sits at the end and
-                # content cards may truncate it, so a match proves nothing.
-                return ""
-        return first if len(first) >= 8 else ""
+    def _confirm_tiktok_post_dialog(page, log: Callable[[str], None] | None = None,
+                                    timeout: int = 15_000) -> None:
+        """Click TikTok's secondary post confirmation dialog in a short window.
 
-    @staticmethod
-    def _caption_key_matches(key: str, text: str) -> bool:
-        normalized = " ".join((text or "").split()).casefold()
-        return bool(key) and key.casefold() in normalized
-
-    @staticmethod
-    def _recent_post_matches_caption(context, caption: str,
-                                     log: Callable[[str], None] | None = None,
-                                     warn: Callable[[str], None] | None = None,
-                                     page=None) -> bool:
+        Clicked Post counts as posted; success is not verified.
+        """
         emit = log or (lambda _message: None)
-        emit_warning = warn or emit
-        key = UploadHandler._post_caption_match_key(caption)
-        if not key:
-            emit("TikTok: caption không đủ khác biệt để kiểm tra đăng trùng, bỏ qua")
-            return False
-        own_page = page is None
-        if own_page:
-            page = context.new_page()
-        try:
-            if not UploadHandler._is_tiktok_content_page(page):
-                page.goto(UploadHandler.TIKTOK_CONTENT_URL,
-                          wait_until="domcontentloaded", timeout=15_000)
-            else:
-                emit("TikTok: đọc danh sách post trên tab nội dung đang mở")
-            texts: list[str] = []
-            for selector in (
-                '[data-e2e="post-item"]',
-                '[data-e2e="post_video_item"]',
-                '[data-e2e="content-item"]',
-                '[data-e2e*="post-item"]',
-            ):
-                try:
-                    items = page.locator(selector)
-                    count = int(items.count())
-                except Exception:
-                    continue
-                for index in range(min(count, 10)):
-                    try:
-                        texts.append(items.nth(index).inner_text(timeout=2_000))
-                    except Exception:
-                        continue
-                if texts:
-                    break
-            if not texts:
-                emit("TikTok: không thấy selector danh sách post, so caption trên toàn trang nội dung")
-                texts.append(page.locator("body").inner_text(timeout=5_000))
-            return any(UploadHandler._caption_key_matches(key, text) for text in texts)
-        except Exception as exc:
-            emit_warning(
-                f"TikTok: không đọc được danh sách post gần nhất, bỏ qua kiểm tra đăng trùng: {exc}")
-            return False
-        finally:
-            if own_page:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-
-    @staticmethod
-    def _has_tiktok_publish_success_text(page) -> bool:
-        for selector in (
-            '[role="alert"]',
-            '[data-e2e*="success"]',
-            '[data-e2e*="toast"]',
-            '[class*="toast" i]',
-            '[class*="Toast"]',
-            '[class*="snackbar" i]',
-        ):
-            try:
-                text = page.locator(selector).first.inner_text(timeout=500)
-            except Exception:
-                continue
-            if text and UploadHandler.TIKTOK_PUBLISH_SUCCESS_TEXT.search(text):
-                return True
-        try:
-            if UploadHandler._is_tiktok_content_page(page):
-                # The content list labels old posts as published; only the
-                # exact caption check can prove this upload exists.
-                return False
-            body = page.locator("body").inner_text(timeout=1_000)
-        except Exception:
-            return False
-        return bool(UploadHandler.TIKTOK_PUBLISH_SUCCESS_TEXT.search(body))
-
-    @staticmethod
-    def _wait_for_tiktok_publish_result(page, context, caption: str, post,
-                                        timeout: int = 150_000,
-                                        log: Callable[[str], None] | None = None,
-                                        warn: Callable[[str], None] | None = None,
-                                        crash_state: dict | None = None) -> None:
-        emit = log or (lambda _message: None)
-        emit_warning = warn or emit
         deadline = time.monotonic() + timeout / 1000
-        next_content_check = 0.0
-        emit("TikTok: đã bấm Post, đang chờ xác nhận đăng")
         while time.monotonic() < deadline:
-            UploadHandler._raise_if_tiktok_browser_oom(page, crash_state)
-            UploadHandler._confirm_tiktok_post_if_needed(
-                page, timeout=500, log=emit)
-            if UploadHandler._is_tiktok_upload_page(page):
-                # Never click Post a second time: a duplicate click can create
-                # a second post when TikTok is slow to react.
-                pass
-            else:
-                try:
-                    url = str(page.url or "")
-                except Exception:
-                    url = ""
-                crashed = (
-                    not url or url.startswith("about:")
-                    or "chrome-error://" in url
-                )
-                if not crashed:
-                    if UploadHandler._has_tiktok_publish_success_text(page):
-                        emit("TikTok: TikTok báo đăng thành công")
-                        return
-                    now = time.monotonic()
-                    if now >= next_content_check:
-                        next_content_check = now + 10
-                        reuse = (
-                            page if UploadHandler._is_tiktok_content_page(page)
-                            else None)
-                        if UploadHandler._recent_post_matches_caption(
-                                context, caption, log=emit, warn=emit_warning,
-                                page=reuse):
-                            emit("TikTok: đã xác nhận post trên trang nội dung")
-                            return
+            if UploadHandler._confirm_tiktok_post_if_needed(
+                    page, timeout=500, log=emit):
+                return
             try:
                 page.wait_for_timeout(500)
             except Exception:
                 time.sleep(0.5)
-        emit_warning(
-            "TikTok: đã bấm Post nhưng chưa xác nhận được đăng thành công "
-            "(URL, toast, hoặc danh sách post); coi như đã đăng theo quy tắc "
-            "đã bấm Post, không upload lại")
 
     @staticmethod
     def _confirm_tiktok_post_if_needed(page, timeout: int = 3_000,

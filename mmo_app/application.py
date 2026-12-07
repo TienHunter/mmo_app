@@ -11,6 +11,7 @@ from .database import Database
 from .services import PipelineOrchestrator, UploadHandler, YouTubeService
 from .settings import Settings
 from .settings import bundled_path
+from .telegram import TelegramService
 from .tunnel import CloudflareQuickTunnel
 from .updater import CLOUDFLARED, YT_DLP, BinaryUpdater, UpdateDeferred
 from .websub import WebSubService
@@ -34,6 +35,7 @@ class Application:
         self.youtube_notifications = YouTubeNotificationWatcher(
             self.database, self.settings, self.youtube)
         self.pipeline = PipelineOrchestrator(self.database, self.settings)
+        self.telegram = TelegramService(self.database, self.settings)
         self.updater = BinaryUpdater(Path(self.settings.data_dir))
         self.tunnel = CloudflareQuickTunnel(
             self.settings,
@@ -70,6 +72,7 @@ class Application:
         self.started = True
         self.stop_event.clear()
         self.youtube_notifications.start()
+        self.telegram.start()
         self.pipeline.start()
         if not self.websub_scheduler_thread or not self.websub_scheduler_thread.is_alive():
             self.websub_scheduler_thread = threading.Thread(
@@ -87,6 +90,7 @@ class Application:
         self.stop_event.set()
         self.websub.stop()
         self.youtube_notifications.stop()
+        self.telegram.stop()
         self.pipeline.pause()
         UploadHandler.close_all_profiles(self.database, self.settings)
         self.tunnel.stop()
@@ -116,6 +120,7 @@ class Application:
         self.stop_event.set()
         self.websub.stop()
         self.youtube_notifications.stop()
+        self.telegram.stop()
         self.pipeline.stop()
         self.tunnel.stop()
         if self.websub_scheduler_thread:
@@ -158,6 +163,13 @@ class Application:
             self.youtube_notifications.start()
         else:
             self.youtube_notifications.stop()
+
+    def refresh_telegram(self) -> None:
+        """Apply Telegram settings without restarting the app."""
+        if self.started and self.telegram.configured:
+            self.telegram.start()
+        else:
+            self.telegram.stop()
 
     def refresh_websub_subscriptions(self, force: bool = False) -> None:
         """Subscribe newly added/reactivated channels without restarting the app."""

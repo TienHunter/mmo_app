@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS job_events(
  id INTEGER PRIMARY KEY, job_id INTEGER, level TEXT NOT NULL, message TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(job_id) REFERENCES jobs(id) ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS tiktok_accounts(
- id INTEGER PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'cdp', endpoint TEXT,
+ id INTEGER PRIMARY KEY, name TEXT NOT NULL, tiktok_url TEXT NOT NULL DEFAULT '',
+ mode TEXT NOT NULL DEFAULT 'cdp', endpoint TEXT,
  gpm_profile_id TEXT, region TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1, daily_limit INTEGER NOT NULL DEFAULT 3,
  posts_today INTEGER NOT NULL DEFAULT 0, counter_date TEXT, status TEXT NOT NULL DEFAULT 'idle',
  hashtags TEXT NOT NULL DEFAULT '', speed REAL NOT NULL DEFAULT 1.0,
@@ -62,3 +63,10 @@ CREATE TABLE IF NOT EXISTS upload_tasks(
  UNIQUE(artifact_id,account_id),
  FOREIGN KEY(media_item_id) REFERENCES media_items(id), FOREIGN KEY(artifact_id) REFERENCES artifacts(id),
  FOREIGN KEY(account_id) REFERENCES tiktok_accounts(id));
+CREATE TABLE IF NOT EXISTS telegram_outbox(
+ id INTEGER PRIMARY KEY, media_item_id INTEGER, account_id INTEGER,
+ kind TEXT NOT NULL, message TEXT NOT NULL, due_at TEXT NOT NULL, sent_at TEXT,
+ attempts INTEGER NOT NULL DEFAULT 0, error_message TEXT,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ UNIQUE(media_item_id,account_id,kind));
+CREATE INDEX IF NOT EXISTS idx_telegram_outbox_due ON telegram_outbox(sent_at,due_at);

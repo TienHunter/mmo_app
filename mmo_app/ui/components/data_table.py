@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from .row_hover import install_row_hover
-from .copyable_table import _ReadOnlyTextDelegate
+from .copyable_table import _ReadOnlyTextDelegate, install_text_selection
 
 
 class DataTable(QTableView):
@@ -23,9 +23,9 @@ class DataTable(QTableView):
         self.setModel(self._model)
         self.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
-        # Dragging stays cell-range selection; text selection opens explicitly
-        # (double-click or context menu) in a wrapped read-only editor.
-        self.setEditTriggers(QAbstractItemView.DoubleClicked)
+        # Dragging inside a text cell selects its text (see CellTextSelection);
+        # dragging an empty cell keeps the usual cell-range selection.
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.setItemDelegate(_ReadOnlyTextDelegate(self))
         self.setAlternatingRowColors(True)
@@ -38,6 +38,7 @@ class DataTable(QTableView):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_copy_menu)
         install_row_hover(self)
+        self.text_selection = install_text_selection(self)
 
     def keyPressEvent(self, event) -> None:
         if event.matches(QKeySequence.Copy):
@@ -59,7 +60,8 @@ class DataTable(QTableView):
         menu.addAction(copy_action)
         select_action = QAction("Bôi đen chữ trong ô", menu)
         select_action.setEnabled(index.isValid())
-        select_action.triggered.connect(lambda: self.edit(index))
+        select_action.triggered.connect(
+            lambda: self.text_selection.open_for(index))
         menu.addAction(select_action)
         menu.exec(self.viewport().mapToGlobal(position))
 

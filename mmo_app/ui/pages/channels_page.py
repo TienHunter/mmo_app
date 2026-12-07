@@ -144,8 +144,11 @@ class ChannelsPage(QWidget):
         for index, width in enumerate(self._load_widths()):
             self.table.setColumnWidth(index, width)
         header.setSectionsClickable(True)
-        header.setSortIndicatorShown(True)
-        header.setSortIndicator(self._sort_column, self._sort_order)
+        if self._sort_column >= 0:
+            header.setSortIndicatorShown(True)
+            header.setSortIndicator(self._sort_column, self._sort_order)
+        else:
+            header.setSortIndicatorShown(False)
         header.sectionClicked.connect(self._sort_by_column)
         header.sectionResized.connect(self._save_widths)
         layout.addWidget(self.table, 1)
@@ -157,8 +160,11 @@ class ChannelsPage(QWidget):
         try:
             column, descending = str(
                 self._preferences.value("ui/channels_sort", "0:0")).split(":")
+            column = int(column)
+            if column < 0:
+                return -1, Qt.AscendingOrder
             return (
-                max(0, min(ACTIONS_COLUMN - 1, int(column))),
+                max(0, min(ACTIONS_COLUMN - 1, column)),
                 Qt.DescendingOrder if int(descending) else Qt.AscendingOrder,
             )
         except ValueError:
@@ -177,15 +183,20 @@ class ChannelsPage(QWidget):
     def _sort_by_column(self, column: int) -> None:
         if column >= ACTIONS_COLUMN:
             return
-        if column == self._sort_column:
-            self._sort_order = (
-                Qt.AscendingOrder if self._sort_order == Qt.DescendingOrder
-                else Qt.DescendingOrder)
-        else:
+        if column != self._sort_column:
             self._sort_column = column
             self._sort_order = Qt.AscendingOrder
-        self.table.horizontalHeader().setSortIndicator(
-            self._sort_column, self._sort_order)
+        elif self._sort_order == Qt.AscendingOrder:
+            self._sort_order = Qt.DescendingOrder
+        else:
+            # Third click clears the sort and returns to SQL order.
+            self._sort_column = -1
+        header = self.table.horizontalHeader()
+        if self._sort_column < 0:
+            header.setSortIndicatorShown(False)
+        else:
+            header.setSortIndicatorShown(True)
+            header.setSortIndicator(self._sort_column, self._sort_order)
         self._preferences.setValue(
             "ui/channels_sort",
             f"{self._sort_column}:{1 if self._sort_order == Qt.DescendingOrder else 0}")
@@ -200,9 +211,10 @@ class ChannelsPage(QWidget):
 
     def _render_page(self) -> None:
         self.table.setRowCount(0)
-        rows = sort_channel_rows(
-            getattr(self, "_all_rows", []), self._sort_column,
-            self._sort_order == Qt.DescendingOrder)
+        all_rows = getattr(self, "_all_rows", [])
+        rows = (all_rows if self._sort_column < 0 else sort_channel_rows(
+            all_rows, self._sort_column,
+            self._sort_order == Qt.DescendingOrder))
         for channel in self.pager.page_rows(rows):
             row = self.table.rowCount()
             self.table.insertRow(row)

@@ -1,6 +1,6 @@
 # Trạng thái dự án — bàn giao cho phiên chat mới
 
-Cập nhật: 2026-12-03
+Cập nhật: 2026-12-07
 
 Đọc file này trước khi sửa code. Nó ghi trạng thái thực tế, các quyết định đã
 chốt, chỗ đang dở và cách kiểm tra. Tài liệu liên quan:
@@ -117,10 +117,9 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
     Seleccionar/Chọn video, kiểm tra visible + `aria-disabled`,
     `data-disabled`, `data-loading`); thấy nút (hoặc input file) rồi mới bắt
     đầu tìm input file. Hết 180 giây chưa xong thì lỗi có ghi bước và số giây.
-  - Trước khi upload, đọc tối đa 10 post gần nhất ở `tiktokstudio`; nếu
-    caption khớp title + `(N)` thì coi như đã đăng, không upload lại. Caption
-    fixed nhiều dòng chỉ có `(N)` ở cuối bị bỏ qua kiểm tra để tránh false
-    positive; không đọc được danh sách thì vẫn upload và ghi cảnh báo.
+  - Không còn kiểm tra đăng trùng trước upload dựa vào caption. Task đã
+    `completed`/`posting` tự bị bỏ qua theo `upload_tasks`; caption giống nhau
+    giữa các phần (nhất là chế độ chỉ hashtag) không còn làm mất upload.
   - Dialog xác nhận đăng được nhận theo regex đa ngữ và fallback cấu trúc
     `div.TUXModal[role="dialog"]` + `button.TUXButton--primary`; handler chạy
     trong vòng poll. Không bao giờ bấm Post lần hai trong cùng lượt.
@@ -132,15 +131,15 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
     Khi pipeline Bắt đầu, `finish_posting_tasks()` chốt mọi task `posting` còn
     sót từ lần chạy trước. Muốn đăng lại thật thì **Thu hồi đã đăng** trong
     Hàng đợi (về `pending`) rồi Thử lại.
-  - App vẫn cố xác nhận sau Post (toast/modal, URL rời `/upload`, caption
-    trong danh sách post) nhưng hết thời gian chỉ ghi WARNING "coi như đã đăng
-    theo quy tắc đã bấm Post" và chốt `completed`, không còn `ManualAction`.
+  - Không kiểm tra kết quả sau Post: bỏ đọc toast/modal và so caption trên
+    trang nội dung, xóa `_recent_post_matches_caption` và
+    `_has_tiktok_publish_success_text`. Sau khi bấm Post chỉ chờ tối đa 15
+    giây bấm hộp thoại xác nhận đăng lần hai nếu có rồi chốt `completed`
+    theo quy tắc đã bấm Post.
   - Đăng thành công thì giữ tab `tiktokstudio` đang mở; phần/video tiếp
     theo của cùng profile bấm nút upload ngay trên tab đó, không `goto` lại
-    trang nội dung. Bước kiểm tra đăng trùng cũng đọc danh sách post trên
-    chính tab đó (không mở tab phụ), kể cả lúc poll xác nhận sau Post khi URL đã
-    về content. Tab chỉ bị đóng khi upload lỗi/OOM, khi đăng xong mà URL không
-    phải content, hoặc khi profile bị đóng lúc hết phần chờ.
+    trang nội dung. Tab chỉ bị đóng khi upload lỗi/OOM, khi đăng xong mà URL
+    không phải content, hoặc khi profile bị đóng lúc hết phần chờ.
   - Sau khi đăng xong task cuối của tài khoản (không còn job upload
     queued/leased/retry_wait, không còn job tải/xử lý của kênh route về tài
     khoản), app gọi GPM `GET /api/v3/profiles/close/{id}`. Build GPM 129+
@@ -219,7 +218,7 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 15`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 16`, migration tự chạy trong `Database.migrate()`.
 
 Các cột quan trọng:
 
@@ -234,8 +233,11 @@ Các cột quan trọng:
     `hashtags`)
   - đăng bài: `publish_enabled`, `daily_limit`, `posts_today`, `counter_date`,
     `active`, `gpm_profile_id`, `region` (ISO-2, `''` = bỏ qua guard region)
+  - `tiktok_url`: link kênh TikTok, chỉ dùng trong tin nhắn Telegram
+    (`Thông báo đã đăng` / `Thông báo kiểm tra`); trống thì tin chỉ có tên kênh
   - AI riêng: `ai_api_url`, `ai_api_key`, `ai_model`, `ai_system_prompt` (legacy,
-    fallback khi Settings trống)
+    fallback khi Settings trống; prompt theo thị trường đọc từ
+    `Settings.ai_system_prompts` theo `region`)
 - `media_items`: `caption` lưu caption gốc sinh ra ở bước process (AI/fixed,
   kể cả tài khoản đang tắt nên không có `upload_tasks`).
   `upload_account_id` là tài khoản thắng video khi một kênh có nhiều tài khoản
@@ -244,6 +246,10 @@ Các cột quan trọng:
   `completed`, `cancelled`), `caption`,
   `scheduled_at`, `posted_at`, `created_at` (UTC; row cũ NULL thì UI fallback
   `media_items.updated_at`). `posting` = đã bấm Post lần đầu, chưa xác nhận.
+- `telegram_outbox`: hàng đợi gửi Telegram. Mỗi video nguồn + tài khoản sinh
+  đúng 2 dòng: `kind='posted'` (gửi ngay) và `kind='remind'` (hẹn sau 135
+  phút), `UNIQUE(media_item_id,account_id,kind)` chống trùng; `sent_at` NULL =
+  chưa gửi, lỗi ghi `attempts`/`error_message` và retry ở vòng quét sau.
 - Trang **Hàng đợi & lịch đăng** hiển thị cả video đã render nhưng chưa có
   `upload_tasks` (tài khoản route đang tắt) với trạng thái **Chưa xếp lịch**,
   nên video nhận từ WebSub vẫn thấy trong queue; cột **Tạo lúc** theo UTC+7,
@@ -378,6 +384,9 @@ default từ `Settings`; global còn là default/fallback. Caption cố định 
 cấu hình chung ở Settings; tài khoản chỉ chọn nguồn caption và hashtag. Tài
 khoản có thể bật **Chỉ điền hashtag lên mô tả** để bỏ title và part marker;
 hashtag lấy từ AI khi nguồn caption là `ai`, ngược lại lấy ô Hashtag caption.
+System prompt AI chọn theo `region` của tài khoản qua `ai_system_prompts`
+(map ISO-2 → prompt); `ai_system_prompt` là prompt chung cho thị trường chưa
+có prompt riêng.
 
 - `active = 1`: dùng account cho route, cắt video và đăng.
 - `region`: mã ISO-2 (ví dụ `US`, `MX`, `VN`); trống thì bỏ qua kiểm tra. Khi có
@@ -550,25 +559,35 @@ chung khóa này.
   - 20 hoạt động gần nhất dạng card nền xen kẽ; giờ xanh `#2563EB`, nội dung
     weight 600.
   - Nút topbar **Hoạt động** ẩn/hiện, ghi nhớ trạng thái.
+  - Panel **Trạng thái hoạt động** nằm trong `QSplitter`; kéo vạch chia để đổi
+    rộng. `_PageStack.minimumSizeHint()` chỉ trả chiều cao (không lấy minimum
+    ngang lớn nhất của các trang) để splitter kéo được cả khi cửa sổ hẹp.
 - Cỡ chữ hiển thị: nút **A− / A+** ở topbar, 8–16pt (mặc định 10pt), phóng
   theo tỉ lệ toàn bộ font trong QSS và chiều cao dòng bảng; ghi nhớ ở
   `QSettings` (`ui/font_pt`). Trang Nhật ký tự giãn dòng theo nội dung/font.
 - Bảng:
   - `CopyableTable` cho video/kênh/queue/logs; click chọn ô; Ctrl+C (hoặc chuột
-    phải → **Sao chép**) copy ô/vùng chọn. Hover ô hiện tooltip đúng giá trị ô
-    (không còn tooltip hướng dẫn chung của cả bảng).
-  - Kéo chuột luôn là chọn vùng ô như bảng thường (không bị lớp phủ chặn).
-    Nháy đúp trong ô hoặc chuột phải → **Bôi đen chữ trong ô** mới mở editor
-    QTextEdit chỉ đọc phủ đúng ô (nền theo theme/zebra, xuống dòng như ô),
+    phải → **Sao chép**) copy ô/vùng chọn. Hover ô chỉ hiện tooltip khi ô bị cắt
+    chữ (bảng Nhật ký giãn dòng đủ nội dung nên không hiện), tránh hộp tooltip
+    lớn nháy lên bảng khi click qua các ô.
+  - Kéo chuột trong ô có chữ bôi đen chữ như trên web: `CellTextSelection` phủ
+    một QTextEdit chỉ đọc khớp nền/font/xuống dòng của ô, nên ô không đổi màu
+    và không còn hộp editor xanh. Click (không kéo) chọn ô ngay khi nhấn chuột
+    như bảng Qt thường; kéo quá ngưỡng mới chuyển sang bôi đen chữ; kéo ở ô
+    rỗng vẫn chọn vùng ô như bảng thường. Nháy đúp không mở editor nữa.
     Ctrl+C copy phần bôi đen; không bôi đen thì copy toàn bộ nội dung ô.
-    `Esc` hoặc click chỗ khác để đóng editor.
+    `Esc`, lăn chuột, cuộn/kéo cột hoặc click chỗ khác để đóng lớp bôi đen.
+    Chuột phải → **Bôi đen chữ trong ô** mở lại lớp này và chọn hết nội dung ô.
+    Muốn copy vùng nhiều ô vẫn dùng click ô đầu rồi Shift+click ô cuối (hoặc
+    giữ Ctrl khi click); giữ Ctrl/Shift khi kéo giữ nguyên hành vi chọn vùng ô.
   - Bảng Kênh có 6 cột cuộn ngang bình thường (không đóng băng cột Thao tác).
   - Kéo cột, line lưới, màu xen kẽ (light `#FFFFFF/#EDF1F7`, dark
     `#131D2E/#1B2739`), hover cả dòng (light `#E6EEFF`, dark `#2B3E5C`).
   - Phân trang client-side mặc định **100 dòng/trang**, chọn 20/50/100.
   - Bảng Video/Hàng đợi/Job/Nhật ký/GPM Profile: bấm tiêu đề cột để sort toàn
-    bộ danh sách (trước phân trang), bấm lại đổi chiều; mặc định giữ thứ tự SQL
-    (mới nhất trước) tới khi bấm. Trang Kênh đã có sort + lưu trạng thái.
+    bộ danh sách (trước phân trang), bấm lại đổi chiều, bấm lần 3 bỏ sort và
+    quay về thứ tự SQL (mới nhất trước). Mặc định giữ thứ tự SQL tới khi bấm.
+    Trang Kênh đã có sort + lưu trạng thái.
   - Trang Nhật ký **không auto refresh**; có nút **Làm mới**, giữ trang hiện tại.
     Chỉ reset về trang 1 khi đổi search, mức độ hoặc tài khoản. Có cột **Tài
     khoản TikTok** và bộ lọc theo tài khoản; tài khoản suy ra từ upload task,
@@ -626,9 +645,10 @@ chung khóa này.
   Cột **Cấu hình xử lý** hiện tốc độ + zoom hiệu dụng, trim, khung giờ bỏ
   qua và các thứ được nhận video nếu có, nhãn lọc Short nếu có. Thêm/bật lại kênh tự gọi refresh WebSub
   subscription ngay.
-  Bấm tiêu đề cột để sắp xếp toàn bộ danh sách (không chỉ trang hiện tại); cột
-  Thao tác không sắp xếp. Cột và chiều sắp xếp lưu trong QSettings
-  `ui/channels_sort` nên mở lại app vẫn giữ nguyên. Độ rộng cột cũng được lưu
+  Bấm tiêu đề cột để sắp xếp toàn bộ danh sách (không chỉ trang hiện tại);
+  bấm lần 3 bỏ sắp xếp và quay về thứ tự mặc định. Cột Thao tác không sắp xếp.
+  Cột và chiều sắp xếp lưu trong QSettings `ui/channels_sort` (`-1` = bỏ sort)
+  nên mở lại app vẫn giữ nguyên. Độ rộng cột cũng được lưu
   (`ui/channels_widths`) và khôi phục khi mở app.
 - Log job có chi tiết:
   - `Bắt đầu tải video: {title} | Tài khoản TikTok: {account} | Kênh: {channel}`
@@ -646,6 +666,29 @@ chung khóa này.
     ghi ngay sau mỗi phần render xong, không chờ đủ các phần.
   - `AI đã sinh caption/hashtag cho video: {title}` rồi xuống dòng caption
     hoàn chỉnh; log trang Nhật ký tự giãn chiều cao dòng khi có xuống dòng.
+  - Nhập caption/hashtag chỉ ghi **một dòng/video**:
+    `TikTok: đã nhập caption và hashtag (N/M hashtag)`; không log từng hashtag
+    đang nhập/đã chọn. Hashtag không khớp gợi ý vẫn ghi WARNING riêng.
+
+- **Thông báo Telegram** (`mmo_app/telegram.py`): cấu hình chung ở
+  Cài đặt → **Bot token** + **Chat ID** (để trống = tắt). Thread `telegram`
+  quét 30 giây/lần; khi đủ mọi phần của một video nguồn đã `completed`
+  (`is_test=0`), không còn job process `queued/leased/retry_wait` và không còn
+  task `pending/posting` của cặp video+tài khoản, app ghi 2 tin vào
+  `telegram_outbox`: **Thông báo đã đăng** gửi ngay, **Thông báo kiểm tra**
+  hẹn sau 2 giờ 15 phút. Nội dung dùng tên + `tiktok_url` của tài khoản, `x` =
+  số phần đã đăng, giờ `HH:MM dd/mm/YYYY` (UTC+7). Gửi qua Bot API bằng
+  `urllib`; lỗi thì retry ở vòng sau. Chỉ tính task có `posted_at` từ
+  `Settings.telegram_enabled_at` (đặt khi lưu cấu hình hoặc lần chạy đầu), nên
+  video đăng trước khi bật không sinh tin. Mỗi lần `start()`,
+  `purge_stale()` xóa tin chưa gửi không còn task completed sau mốc (dọn tin
+  cũ do bản trước xếp hàng); tin đã gửi không đụng. Thread chạy khi app đã Bắt
+  đầu và dừng khi Tạm dừng; tin quá hạn được gửi bù ở lần bật kế tiếp. Task
+  test và task không có tài khoản không sinh tin. Bấm Lưu cài đặt khi
+  token/chat ID thay đổi: gửi 1 tin thử `Đã kết nối thông báo Telegram.`
+  (thread riêng, không chặn UI; lỗi ghi vào Nhật ký), xóa các tin chưa gửi
+  của cấu hình cũ và đặt lại mốc `telegram_enabled_at`; tin đã gửi giữ nguyên
+  để chống trùng.
 
 ## 10. WebSub / Cloudflare
 
@@ -709,6 +752,7 @@ mmo_app/
   application.py           # vòng đời app, WebSub refresh, binary updater
   database.py, schema.sql  # DB + migration
   settings.py              # Settings + defaults
+  telegram.py              # outbox + gửi thông báo Telegram
   websub.py                # HTTP callback, subscribe/renew
   youtube_notifications.py # fast path: đọc toast YouTube trong Windows WPN DB
   ui/
@@ -719,7 +763,8 @@ mmo_app/
     services/repository.py # SQL cho UI, format UTC+7, pipeline_activity/ETA
     theme/tokens.py        # QSS light/dark
 CLAUDE.md                  # hướng dẫn ngắn tự nạp mỗi phiên
-tests/test_pipeline.py     # 145 tests
+tests/test_pipeline.py     # phần lớn test pipeline/UI
+tests/test_telegram.py     # outbox + nội dung tin Telegram
 ```
 
 `mmo_app/ui/` đã commit trong `f243dcc` trên nhánh
@@ -829,7 +874,7 @@ file sửa chưa commit (CUDA, caption global, download quality, cookie, UI tabl
 
 1. Đọc `CLAUDE.md` + file này + 3 file `NOTES_*`/`SPEC_*`.
 2. `git status` để biết phần chưa commit; nhánh hiện tại `feat/pyside6-pipeline`.
-3. Chạy `unittest discover -s tests -v`; kỳ vọng **155 tests OK** trở lên.
+3. Chạy `unittest discover -s tests -v`; kỳ vọng tất cả test OK.
 4. Nếu sửa pipeline, kiểm tra cả job download/process/upload và video dùng link.
 5. Nếu sửa UI bảng, giữ chọn/copy một phần chữ, kéo cột, xen kẽ, phân trang
    100 dòng/trang, line lưới.
