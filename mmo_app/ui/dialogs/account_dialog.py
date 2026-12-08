@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...regions import COUNTRIES, region_display
+from ...services import BLUR_BACKGROUND
 
 
 class AccountDialog(QDialog):
@@ -206,17 +207,26 @@ class AccountDialog(QDialog):
         self.overlay_enabled.setChecked(bool(defaults.get("overlay_enabled", False)))
         processing_form.addRow("", self.overlay_enabled)
 
-        self.background_path = QLineEdit()
-        default_background = str(defaults.get("background_path") or "")
-        self.background_path.setPlaceholderText(
-            default_background or "Để trống để dùng nền đen")
-        processing_form.addRow(
-            "Video/ảnh nền", self._path_row(self.background_path, "media"))
+        self.background_mode = QComboBox()
+        self.background_mode.addItem("Nền đen", "")
+        self.background_mode.addItem("Nền mờ", BLUR_BACKGROUND)
+        self.background_mode.setToolTip(
+            "Nền mờ: làm mờ chính video để lấp đầy khung hình.")
+        processing_form.addRow("Nền video", self.background_mode)
 
         posting_form = section("Đăng TikTok")
         self.publish_enabled = QCheckBox("Cho phép app bấm Đăng cho tài khoản này")
         self.publish_enabled.setChecked(bool(defaults.get("publish_enabled", False)))
         posting_form.addRow("", self.publish_enabled)
+
+        self.one_source_per_day = QCheckBox(
+            "Mỗi ngày chỉ tự đăng các phần từ 1 video nguồn")
+        self.one_source_per_day.setToolTip(
+            "Áp dụng cho video nhận tự động qua WebSub/thông báo. Sau khi video "
+            "nguồn đầu tiên trong ngày được đăng, các video khác vẫn được tải và "
+            "cắt nhưng không tự đăng; vào Hàng đợi bấm Thử lại đăng để đăng tay. "
+            "Mốc ngày tính theo timezone của Region tài khoản.")
+        posting_form.addRow("", self.one_source_per_day)
 
         storage_form = section("Lưu trữ & thông báo")
         self.output_dir = QLineEdit()
@@ -275,11 +285,14 @@ class AccountDialog(QDialog):
             self.overlay_enabled.setChecked(
                 bool(overlay_enabled) if overlay_enabled is not None
                 else bool(defaults.get("overlay_enabled", False)))
-            self.background_path.setText(account.get("background_path") or "")
+            self.background_mode.setCurrentIndex(max(0, self.background_mode.findData(
+                str(account.get("background_path") or "").strip())))
             publish_enabled = account.get("publish_enabled")
             self.publish_enabled.setChecked(
                 bool(publish_enabled) if publish_enabled is not None
                 else bool(defaults.get("publish_enabled", False)))
+            self.one_source_per_day.setChecked(
+                bool(account.get("one_source_per_day")))
             self.caption_mode.setCurrentIndex(
                 max(0, self.caption_mode.findData(account.get("caption_mode") or "")))
             self.caption_hashtags_only.setChecked(
@@ -317,10 +330,6 @@ class AccountDialog(QDialog):
             path, _ = QFileDialog.getOpenFileName(
                 self, "Chọn âm thanh chuông", edit.text(),
                 "Âm thanh (*.wav *.mp3);;Tất cả file (*.*)")
-        elif kind == "media":
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Chọn video/ảnh nền", edit.text(),
-                "Video/Ảnh (*.mp4 *.mov *.mkv *.webm *.jpg *.jpeg *.png *.webp *.bmp);;Tất cả file (*.*)")
         else:
             path = QFileDialog.getExistingDirectory(self, "Chọn thư mục", edit.text())
         if path:
@@ -375,8 +384,9 @@ class AccountDialog(QDialog):
             "trim_end_seconds": self.trim_end.value(),
             "split_enabled": self.split_enabled.isChecked(),
             "overlay_enabled": self.overlay_enabled.isChecked(),
-            "background_path": self.background_path.text().strip(),
+            "background_path": self.background_mode.currentData() or "",
             "publish_enabled": self.publish_enabled.isChecked(),
+            "one_source_per_day": self.one_source_per_day.isChecked(),
             "caption_mode": self.caption_mode.currentData() or "",
             "caption_text": str(self._account.get("caption_text") or ""),
             "caption_hashtags_only": self.caption_hashtags_only.isChecked(),

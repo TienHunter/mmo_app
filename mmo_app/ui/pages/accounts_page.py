@@ -208,6 +208,7 @@ class AccountsPage(QWidget):
             f"Cắt phần: {'Bật' if _flag(account.get('split_enabled'), True) else 'Tắt'}  ·  "
             f"Caption trên video: {'Bật' if _flag(account.get('overlay_enabled'), False) else 'Tắt'}  ·  "
             f"Quyền đăng: {'Bật' if _flag(account.get('publish_enabled'), False) else 'Tắt'}  ·  "
+            f"1 video nguồn/ngày: {'Bật' if account.get('one_source_per_day') else 'Tắt'}  ·  "
             f"Chuông: {'Bật' if _flag(account.get('bell_enabled'), True) else 'Tắt'}"
         )
         flags.setObjectName("muted")
@@ -252,7 +253,6 @@ class AccountsPage(QWidget):
             "zoom_height_percent": int(settings.video_zoom_percent or 100),
             "split_enabled": bool(settings.split_enabled),
             "overlay_enabled": bool(settings.overlay_text_enabled),
-            "background_path": settings.video_background_path,
             "publish_enabled": bool(settings.tiktok_publish_enabled),
             "output_dir": settings.output_dir,
         }
@@ -293,6 +293,7 @@ class AccountsPage(QWidget):
             values["overlay_enabled"],
             values["background_path"],
             values["publish_enabled"],
+            values["one_source_per_day"],
             values["ai_api_url"],
             values["ai_api_key"],
             values["ai_model"],
@@ -349,6 +350,7 @@ class AccountsPage(QWidget):
             values["overlay_enabled"],
             values["background_path"],
             values["publish_enabled"],
+            values["one_source_per_day"],
             values["ai_api_url"],
             values["ai_api_key"],
             values["ai_model"],

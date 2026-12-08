@@ -6,3 +6,5 @@ yt-dlp[default]>=2026.11.23
 playwright>=1.45,<2
 # Qt Widgets + core runtime only; WebEngine/PDF add-ons are not needed by MMO App.
 PySide6-Essentials>=6.8,<7
+# IANA timezone data for zoneinfo on Windows (per-region posting day).
+tzdata>=2024.1

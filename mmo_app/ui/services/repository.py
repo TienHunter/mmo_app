@@ -367,6 +367,7 @@ class UIRepository:
         overlay_enabled: bool | None = None,
         background_path: str = "",
         publish_enabled: bool | None = None,
+        one_source_per_day: bool = False,
         ai_api_url: str = "",
         ai_api_key: str = "",
         ai_model: str = "",
@@ -385,9 +386,10 @@ class UIRepository:
                      output_dir,notification_sound,
                      bell_enabled,
                      split_enabled,overlay_enabled,background_path,publish_enabled,
+                     one_source_per_day,
                      ai_api_url,ai_api_key,ai_model,ai_system_prompt,
                      trim_start_seconds,trim_end_seconds,tiktok_url)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, 1 if caption_hashtags_only else 0,
@@ -395,6 +397,7 @@ class UIRepository:
                  1 if bell_enabled else 0,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
+                 1 if one_source_per_day else 0,
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt,
                  max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
                  str(tiktok_url or "").strip()),
@@ -429,6 +432,7 @@ class UIRepository:
         overlay_enabled: bool | None = None,
         background_path: str = "",
         publish_enabled: bool | None = None,
+        one_source_per_day: bool = False,
         ai_api_url: str = "",
         ai_api_key: str = "",
         ai_model: str = "",
@@ -448,6 +452,7 @@ class UIRepository:
                        output_dir=?,notification_sound=?,
                        bell_enabled=?,
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
+                       one_source_per_day=?,
                        ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?,
                        trim_start_seconds=?,trim_end_seconds=?,tiktok_url=?
                    WHERE id=?""",
@@ -458,6 +463,7 @@ class UIRepository:
                  1 if bell_enabled else 0,
                  _optional_flag(split_enabled), _optional_flag(overlay_enabled),
                  background_path, _optional_flag(publish_enabled),
+                 1 if one_source_per_day else 0,
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt, region,
                  max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
                  str(tiktok_url or "").strip(),
@@ -476,6 +482,7 @@ class UIRepository:
             rows = connection.execute(
                 """SELECT c.id, c.channel_id, c.title, c.source_url, c.active,
                           c.subscription_status, c.last_checked_at,
+                          s.route_id, s.active AS route_active,
                           s.segment_seconds, s.speed AS route_speed,
                           s.video_type AS video_type,
                           s.skip_hours,
@@ -566,7 +573,8 @@ class UIRepository:
                      trim_start_seconds=excluded.trim_start_seconds,
                      trim_end_seconds=excluded.trim_end_seconds,
                      skip_hours=excluded.skip_hours,
-                     post_weekdays=excluded.post_weekdays""",
+                     post_weekdays=excluded.post_weekdays,
+                     active=1""",
                 (route_id, channel_id, source_url, segment_seconds, speed, video_type,
                  1 if follow_account else 0, zoom_width_percent, zoom_height_percent,
                  trim_start_seconds, trim_end_seconds, skip_hours, post_weekdays),
@@ -697,20 +705,40 @@ class UIRepository:
                 (channel_id,)).fetchone()
             if not remaining:
                 connection.execute("DELETE FROM channels WHERE channel_id=?", (channel_id,))
+            else:
+                self._refresh_channel_active(connection, channel_id)
 
-    def set_channel_active(self, channel_id: str, active: bool) -> None:
+    def set_channel_active(self, channel_id: str, route_id: int,
+                           active: bool) -> None:
+        """Pause/resume one account's follow of a shared YouTube channel."""
         with self.database.connect() as connection:
             connection.execute(
-                "UPDATE channels SET active=? WHERE channel_id=?",
-                (1 if active else 0, channel_id),
+                """UPDATE channel_route_sources SET active=?
+                   WHERE route_id=? AND channel_id=?""",
+                (1 if active else 0, int(route_id), channel_id),
             )
+            self._refresh_channel_active(connection, channel_id)
+
+    @staticmethod
+    def _refresh_channel_active(connection, channel_id: str) -> None:
+        """Channel stays active while at least one account still follows it."""
+        connection.execute(
+            """UPDATE channels SET active=EXISTS(
+                 SELECT 1 FROM channel_route_sources s
+                 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+                 WHERE s.channel_id=channels.channel_id AND s.active=1)
+               WHERE channel_id=?""",
+            (channel_id,),
+        )
 
     def active_channels(self) -> list[dict[str, Any]]:
         with self.database.connect() as connection:
             rows = connection.execute(
                 """SELECT DISTINCT s.channel_id, s.source_url
                    FROM channel_route_sources s
-                   JOIN channels c ON c.channel_id = s.channel_id AND c.active=1"""
+                   JOIN channel_routes r ON r.id = s.route_id AND r.active=1
+                   JOIN channels c ON c.channel_id = s.channel_id AND c.active=1
+                   WHERE s.active=1"""
             ).fetchall()
         return [dict(row) for row in rows]
 

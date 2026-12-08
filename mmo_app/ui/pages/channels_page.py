@@ -70,6 +70,11 @@ def _processing_label(channel: dict) -> str:
     return label
 
 
+def _route_active(channel: dict) -> bool:
+    value = channel.get("route_active")
+    return bool(channel.get("active") if value is None else value)
+
+
 def _channel_sort_text(channel: dict, column: int) -> str:
     if column == 0:
         return channel["title"] or channel["channel_id"]
@@ -80,7 +85,7 @@ def _channel_sort_text(channel: dict, column: int) -> str:
     if column == 3:
         return _processing_label(channel)
     if column == 4:
-        return "Đang theo dõi" if channel["active"] else "Đã tạm dừng"
+        return "Đang theo dõi" if _route_active(channel) else "Đã tạm dừng"
     return ""
 
 
@@ -220,7 +225,7 @@ class ChannelsPage(QWidget):
             self.table.insertRow(row)
             name_item = QTableWidgetItem(channel["title"] or channel["channel_id"])
             name_item.setData(Qt.UserRole, channel["channel_id"])
-            active = bool(channel["active"])
+            active = _route_active(channel)
             self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(channel["source_url"] or ""))
             self.table.setItem(row, 2, QTableWidgetItem(channel["account_name"] or "Chưa gán"))
@@ -331,8 +336,11 @@ class ChannelsPage(QWidget):
         show_toast(self, f"Đã xóa kênh {label}.", "success")
 
     def _toggle_channel(self, channel: dict) -> None:
+        route_id = channel.get("route_id")
+        if route_id is None:
+            return
         self.repository.set_channel_active(
-            channel["channel_id"], not bool(channel["active"]))
+            channel["channel_id"], int(route_id), not _route_active(channel))
         self._sync_settings_channels()
         self.application.refresh_websub_subscriptions()
         self.refresh()

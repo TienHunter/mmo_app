@@ -16,8 +16,10 @@ from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
+from zoneinfo import ZoneInfo
 
 from .database import Database, utc_now
+from .region_timezones import region_timezone
 from .settings import DEFAULT_GPM_API_URL, Settings, bundled_path
 
 LOGGER = logging.getLogger(__name__)
@@ -33,6 +35,9 @@ MAX_VIDEO_PARTS = 5
 # shortcut: YouTube may raise the Shorts limit; adjust if that changes.
 SHORT_VIDEO_MAX_SECONDS = 180.0
 VIDEO_TYPE_FILTERS = ("all", "long", "short")
+# Account background choice stored in background_path: "blur" fills the frame
+# with a blurred copy of the video; empty keeps the black pad.
+BLUR_BACKGROUND = "blur"
 
 # codec + args; CRF/CQ 18 giữ chất lượng gần tương đương x264.
 VIDEO_ENCODER_ARGS = {
@@ -65,7 +70,7 @@ SELECT a.*, s.background_path AS route_background_path,
 FROM channel_route_sources s
 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
 JOIN tiktok_accounts a ON a.id=r.account_id
-WHERE s.channel_id=? ORDER BY r.id
+WHERE s.channel_id=? AND s.active=1 ORDER BY r.id
 """
 
 ROUTE_ACCOUNT_SQL = ROUTE_ACCOUNTS_SQL + " LIMIT 1"
@@ -407,6 +412,23 @@ def local_today() -> str:
     return datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
 
 
+def region_day_bounds(region: str, now: datetime | None = None) -> tuple[str, str]:
+    """UTC [start, end) of the current day in the account region timezone."""
+    zone_id = region_timezone(region)
+    try:
+        zone = ZoneInfo(zone_id) if zone_id else LOCAL_TZ
+    except Exception:
+        # Missing tzdata on Windows: keep the app running on UTC+7.
+        zone = LOCAL_TZ
+    moment = (now or datetime.now(timezone.utc)).astimezone(zone)
+    start = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = start + timedelta(days=1)
+    return (
+        start.astimezone(timezone.utc).isoformat(),
+        end.astimezone(timezone.utc).isoformat(),
+    )
+
+
 def _hidden_subprocess_kwargs() -> dict:
     if os.name != "nt":
         return {}
@@ -642,7 +664,11 @@ class YouTubeService:
             if values:
                 marks = ",".join("?" for _ in values)
                 connection.execute(
-                    f"UPDATE channels SET active=(channel_id IN ({marks}))", values)
+                    f"""UPDATE channels SET active=(channel_id IN ({marks}) AND EXISTS(
+                          SELECT 1 FROM channel_route_sources s
+                          JOIN channel_routes r ON r.id=s.route_id AND r.active=1
+                          WHERE s.channel_id=channels.channel_id AND s.active=1))""",
+                    values)
 
     @staticmethod
     def _skip_message(connection, channel_id: str,
@@ -1725,7 +1751,7 @@ class ProcessHandler:
                 """SELECT a.name FROM channel_route_sources s
                 JOIN channel_routes r ON r.id=s.route_id AND r.active=1
                 JOIN tiktok_accounts a ON a.id=r.account_id AND a.active=1
-                WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
+                WHERE s.channel_id=? AND s.active=1 ORDER BY r.id LIMIT 1""",
                 (channel_id,),
             ).fetchone()
         return self.safe_folder_name(row["name"] if row else (channel_id or "unknown"))
@@ -1864,11 +1890,15 @@ class ProcessHandler:
                     destination, title, part, total_parts, video_box)
                 video_filters.extend(overlay_filters)
                 temporary_files.extend(text_files)
+        background_path = str(options.background_path or "").strip()
+        use_blur = (
+            background_path == BLUR_BACKGROUND
+            and bool(self.ASPECT_SIZES.get(options.aspect_ratio)))
         background = Path(
-            options.background_path) if options.background_path else None
+            background_path) if background_path and not use_blur else None
         use_background = bool(background and background.is_file(
         ) and self.ASPECT_SIZES.get(options.aspect_ratio))
-        if destination.is_file() and destination.stat().st_size > 0 and not video_filters and not use_background and not caption_image and start == 0 and length is None:
+        if destination.is_file() and destination.stat().st_size > 0 and not video_filters and not use_background and not use_blur and not caption_image and start == 0 and length is None:
             return
         command = [self.settings.media_binary(
             "ffmpeg"), "-y", "-ss", str(start)]
@@ -1883,14 +1913,14 @@ class ProcessHandler:
         if caption_image:
             command += ["-i", str(caption_image)]
             caption_index = 2 if use_background else 1
-            if use_background:
+            if use_background or use_blur:
                 graph = self.background_video_filter(
                     options, [], output_label="base")
             else:
                 graph = f"[0:v]{','.join(video_filters) or 'null'}[base]"
             graph += f";[base][{caption_index}:v]overlay={caption_x}:{caption_y}[v]"
             command += ["-filter_complex", graph, "-map", "[v]", "-map", "0:a?"]
-        elif use_background:
+        elif use_background or use_blur:
             command += ["-filter_complex", self.background_video_filter(
                 options, []), "-map", "[v]", "-map", "0:a?"]
         elif video_filters:
@@ -1898,7 +1928,7 @@ class ProcessHandler:
         if speed_changed:
             command += ["-af", self.audio_speed_filter(options.speed)]
         cuda_command: list[str] | None = None
-        if encoder_name.startswith("cuda") and not use_background and not overlay_fallback and base_video_filter:
+        if encoder_name.startswith("cuda") and not use_background and not use_blur and not overlay_fallback and base_video_filter:
             cuda_filter = self.cuda_video_filter(
                 options.aspect_ratio, zoom_width, zoom_height)
             if cuda_filter:
@@ -2283,12 +2313,26 @@ class ProcessHandler:
             source_filters.append(
                 f"crop=min(iw\\,{width}):min(ih\\,{height}):(iw-ow)/2:(ih-oh)/2")
         source_filters.append("setsar=1")
-        merged = (
-            f"[1:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1[bg];"
-            f"[0:v]{','.join(source_filters)}[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1"
-        )
+        if options.background_path.strip() == BLUR_BACKGROUND:
+            small_width, small_height = max(2, width // 4), max(2, height // 4)
+            speed_filter = (
+                f"setpts=PTS/{options.speed:.6g},"
+                if abs(options.speed - 1.0) > 0.001 else "")
+            merged = (
+                f"[0:v]split=2[bg0][fg0];"
+                f"[bg0]{speed_filter}scale={small_width}:{small_height}:"
+                f"force_original_aspect_ratio=increase,crop={small_width}:{small_height},"
+                f"gblur=sigma=8,scale={width}:{height},setsar=1[bg];"
+                f"[fg0]{','.join(source_filters)}[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1"
+            )
+        else:
+            merged = (
+                f"[1:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},setsar=1[bg];"
+                f"[0:v]{','.join(source_filters)}[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1"
+            )
         if tail_filters:
             merged += "," + ",".join(tail_filters)
         return merged + f"[{output_label}]"
@@ -2340,6 +2384,33 @@ class ProcessHandler:
                     "SELECT * FROM tiktok_accounts WHERE active=1 ORDER BY id LIMIT 1").fetchone()
             return account
 
+    def _hold_auto_upload(self, connection, account, media_id: int) -> tuple[bool, str]:
+        """One source per day: the account already auto-posted another video today."""
+        if not int(account["one_source_per_day"] or 0):
+            return False, ""
+        publish_enabled = (
+            self.settings.tiktok_publish_enabled
+            if account["publish_enabled"] is None
+            else bool(account["publish_enabled"]))
+        if not publish_enabled:
+            return False, ""
+        start, end = region_day_bounds(str(account["region"] or ""))
+        row = connection.execute(
+            """SELECT m.title FROM upload_tasks u
+               JOIN media_items m ON m.id=u.media_item_id
+               WHERE u.account_id=? AND u.is_test=0 AND u.media_item_id<>?
+                 AND u.status<>'cancelled'
+                 AND (
+                   (u.created_at>=? AND u.created_at<? AND EXISTS (
+                      SELECT 1 FROM jobs j
+                      WHERE j.kind='upload'
+                        AND j.idempotency_key='upload:'||u.id
+                        AND j.status<>'cancelled'))
+                   OR (u.posted_at>=? AND u.posted_at<?))
+               ORDER BY u.created_at LIMIT 1""",
+            (account["id"], media_id, start, end, start, end)).fetchone()
+        return (True, str(row["title"] or "")) if row else (False, "")
+
     def _route_uploads(self, media_id: int, caption: str,
                        account_id: int | None = None, is_test: bool = False,
                        base_caption: str | None = None,
@@ -2348,6 +2419,7 @@ class ProcessHandler:
                        total_parts: int | None = None) -> None:
         queued: list[tuple[int, int]] = []
         test_message = ""
+        hold_message = ""
         account = self._resolve_upload_account(media_id, account_id)
         if account and not is_test and not bool(account["active"]):
             # Account is paused: still process locally, but never post.
@@ -2361,6 +2433,20 @@ class ProcessHandler:
             ).fetchall()
             if not account:
                 return
+            # Automatic WebSub/notification routing only: a manual link or
+            # "Thử lại đăng" in the queue is always allowed.
+            hold_auto = False
+            hold_source = ""
+            had_tasks = False
+            if not is_test and account_id is None:
+                hold_auto, hold_source = self._hold_auto_upload(
+                    connection, account, media_id)
+                if hold_auto:
+                    had_tasks = connection.execute(
+                        """SELECT 1 FROM upload_tasks
+                           WHERE media_item_id=? AND account_id=? LIMIT 1""",
+                        (media_id, account["id"]),
+                    ).fetchone() is not None
             if total_parts is None:
                 total_parts = len(artifacts)
             if base_caption is None:
@@ -2388,14 +2474,23 @@ class ProcessHandler:
                     "SELECT id FROM upload_tasks WHERE artifact_id=? AND account_id=?",
                     (artifact["id"], account["id"]),
                 ).fetchone()
-                if not is_test:
+                if not is_test and not hold_auto:
                     queued.append((int(task["id"]), media_id))
             if is_test:
                 test_message = (
                     f"Dùng link video: đã tạo {len(artifacts)} bản ghi hàng đợi "
                     f"cho tài khoản {account['name']}")
+            if hold_auto and not had_tasks:
+                region_label = str(account["region"] or "").strip().upper() or "UTC+7"
+                hold_message = (
+                    f"Tài khoản {account['name']}: hôm nay đã có video nguồn "
+                    f"\"{hold_source or 'khác'}\" (mốc ngày theo giờ vùng "
+                    f"{region_label}). Video này vẫn được cắt nhưng không tự đăng; "
+                    "vào Hàng đợi bấm Thử lại đăng nếu muốn đăng.")
         if test_message:
             self.db.event(None, "INFO", test_message)
+        if hold_message:
+            self.db.event(None, "INFO", hold_message)
         for task_id, item_id in queued:
             self.db.enqueue(
                 "upload", item_id, f"upload:{task_id}", json.dumps({"task_id": task_id}))
@@ -2681,7 +2776,7 @@ class UploadHandler:
                 """SELECT a.* FROM channel_route_sources s
                    JOIN channel_routes r ON r.id=s.route_id AND r.active=1
                    JOIN tiktok_accounts a ON a.id=r.account_id
-                   WHERE s.channel_id=? ORDER BY r.id LIMIT 1""",
+                   WHERE s.channel_id=? AND s.active=1 ORDER BY r.id LIMIT 1""",
                 (channel_id,),
             ).fetchone()
             if not account:
@@ -3369,9 +3464,15 @@ class UploadHandler:
                     UploadHandler._human_click(page, post)
                     UploadHandler._confirm_tiktok_post_dialog(page, log=emit)
                     emit("TikTok: đăng video hoàn tất")
-                    # Keep the content tab so the next part reuses it; any
-                    # other URL is released to free the upload preview.
-                    keep_page = UploadHandler._is_tiktok_content_page(page)
+                    # TikTok redirects to the content list a few seconds after
+                    # Post. Keep that tab so the next part only has to click
+                    # its upload button instead of reloading the whole studio.
+                    keep_page = UploadHandler._wait_for_tiktok_post_redirect(
+                        page, log=emit, crash_state=crash_state)
+                    if not keep_page:
+                        emit(
+                            "TikTok: tab upload chưa về trang nội dung sau khi "
+                            "đăng, đóng tab để giải phóng preview video")
                     return
                 except TikTokBrowserOutOfMemory as exc:
                     if post_clicked:
@@ -3484,6 +3585,36 @@ class UploadHandler:
             if UploadHandler._is_tiktok_content_page(page):
                 return page
         return None
+
+    @staticmethod
+    def _wait_for_tiktok_post_redirect(
+            page, timeout: int = 15_000,
+            log: Callable[[str], None] | None = None,
+            crash_state: dict | None = None) -> bool:
+        """Wait for TikTok to redirect to the content list after Post.
+
+        Returns True when the tab can be reused by the next part.
+        """
+        emit = log or (lambda _message: None)
+        deadline = time.monotonic() + timeout / 1000
+        while time.monotonic() < deadline:
+            if crash_state and crash_state.get("crashed"):
+                return False
+            try:
+                if page.is_closed():
+                    return False
+            except Exception:
+                pass
+            if UploadHandler._is_tiktok_content_page(page):
+                emit(
+                    "TikTok: tab đã về trang nội dung sau khi đăng, "
+                    "giữ tab cho phần tiếp theo")
+                return True
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                time.sleep(0.5)
+        return False
 
     @staticmethod
     def _wait_for_tiktok_upload_page_ready(

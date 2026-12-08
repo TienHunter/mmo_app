@@ -136,10 +136,11 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
     `_has_tiktok_publish_success_text`. Sau khi bấm Post chỉ chờ tối đa 15
     giây bấm hộp thoại xác nhận đăng lần hai nếu có rồi chốt `completed`
     theo quy tắc đã bấm Post.
-  - Đăng thành công thì giữ tab `tiktokstudio` đang mở; phần/video tiếp
-    theo của cùng profile bấm nút upload ngay trên tab đó, không `goto` lại
-    trang nội dung. Tab chỉ bị đóng khi upload lỗi/OOM, khi đăng xong mà URL
-    không phải content, hoặc khi profile bị đóng lúc hết phần chờ.
+  - Đăng thành công thì chờ tối đa 15 giây tab tự redirect về
+    `tiktokstudio/content` rồi giữ tab; phần/video tiếp theo của cùng profile
+    bấm nút upload ngay trên tab đó, không `goto` lại trang nội dung. Tab chỉ
+    bị đóng khi upload lỗi/OOM, khi hết 15 giây mà URL vẫn chưa phải content,
+    hoặc khi profile bị đóng lúc hết phần chờ.
   - Sau khi đăng xong task cuối của tài khoản (không còn job upload
     queued/leased/retry_wait, không còn job tải/xử lý của kênh route về tài
     khoản), app gọi GPM `GET /api/v3/profiles/close/{id}`. Build GPM 129+
@@ -218,20 +219,23 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 16`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 17`, migration tự chạy trong `Database.migrate()`.
 
 Các cột quan trọng:
 
 - `tiktok_accounts`:
   - cấu hình xử lý: `speed`, `zoom_width_percent`, `zoom_height_percent`,
     `trim_start_seconds`, `trim_end_seconds`, `split_enabled`, `overlay_enabled`,
-    `background_path`, `output_dir`, `notification_sound`, `bell_enabled`
+    `background_path` (dialog tài khoản chỉ còn `''` = nền đen, `blur` = nền
+    mờ; giá trị đường dẫn cũ vẫn được pipeline dùng nếu chưa sửa tài khoản),
+    `output_dir`, `notification_sound`, `bell_enabled`
     (mặc định 1; tắt thì tài khoản không kêu chuông khi nhận video mới)
   - caption: `caption_mode` (`''` = theo global, `fixed`, `ai`), `caption_text`
     (legacy), `hashtags`, `caption_hashtags_only` (1 = chỉ nhập hashtag lên mô
     tả TikTok, bỏ title/part; nguồn AI lấy hashtag AI sinh, còn lại lấy
     `hashtags`)
-  - đăng bài: `publish_enabled`, `daily_limit`, `posts_today`, `counter_date`,
+  - đăng bài: `publish_enabled`, `one_source_per_day`, `daily_limit`,
+    `posts_today`, `counter_date`,
     `active`, `gpm_profile_id`, `region` (ISO-2, `''` = bỏ qua guard region)
   - `tiktok_url`: link kênh TikTok, chỉ dùng trong tin nhắn Telegram
     (`Thông báo đã đăng` / `Thông báo kiểm tra`); trống thì tin chỉ có tên kênh
@@ -288,6 +292,10 @@ Các cột quan trọng:
   không còn ràng buộc `UNIQUE(channel_id)`. Trang **Kênh theo dõi** hiển thị
   mỗi kênh một dòng cho mỗi tài khoản; **Sửa**/**Xóa** chỉ tác động dòng của
   tài khoản đó, xóa dòng cuối cùng mới xóa kênh khỏi `channels`.
+  `channel_route_sources.active` bật/tắt theo từng cặp kênh + tài khoản:
+  **Tạm dừng** một dòng không ảnh hưởng dòng của tài khoản khác;
+  `channels.active` tự suy ra = còn ít nhất một dòng `active=1` (kèm route
+  active), nên WebSub chỉ dừng khi mọi tài khoản đều tạm dừng.
   `channel_route_sources.video_type` = `all` / `long` / `short` (lọc video tải
   về theo kênh). `follow_account = 1` (mặc định): kênh dùng tốc độ, zoom và
   bỏ đầu/cuối của tài khoản TikTok; `= 0`: dùng `speed`,
@@ -304,7 +312,8 @@ Các cột quan trọng:
   (> 0) sang `follow_account=0` và chép zoom/trim hiện tại của tài khoản để
   giữ nguyên hành vi.
 - Chia sẻ kênh cho nhiều tài khoản là độc quyền theo video: ngay ở
-  `YouTubeService.discover`, duyệt route theo `channel_routes.id` tăng dần,
+  `YouTubeService.discover`, duyệt route theo `channel_routes.id` tăng dần
+  trong các dòng `channel_route_sources` đang `active=1`,
   tài khoản đầu tiên qua cả `skip_hours`, `post_weekdays` và `video_type` được
   ghi vào `media_items.upload_account_id`; chuông dùng đúng tài khoản đó;
   prewarm GPM chỉ chạy trong `_finish_download` sau khi tải xong. Kênh có lọc
@@ -327,9 +336,20 @@ chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
 - Mỗi phần render xong được lưu artifact và tạo `upload_tasks` + job upload
   ngay, không đợi render đủ các phần; upload worker có thể đăng phần 1 trong
   lúc phần 2 đang cắt. Caption/số phần dùng `total_parts` tính trước vòng render.
+- **1 video nguồn/ngày** (`tiktok_accounts.one_source_per_day=1`, chỉ khi
+  tài khoản đang được phép đăng): video nhận tự động qua WebSub/thông báo chỉ
+  tạo job upload cho video nguồn đầu tiên trong ngày; các video nguồn khác
+  vẫn tải và cắt nhưng chỉ tạo `upload_tasks` trạng thái `pending`, không xếp
+  job upload. Mốc ngày tính theo timezone của `region` tài khoản
+  (`region_day_bounds`, thiếu `region` thì dùng UTC+7). Task `is_test`, lần
+  chạy link thủ công và nút **Thử lại đăng** trong Hàng đợi luôn được xếp job
+  bình thường.
 
-- Đầu ra cố định 9:16, canvas 1080×1920, nền đen, `scale + pad`. Mặc định CPU
-  `libx264 -crf 18 -pix_fmt yuv420p`.
+- Đầu ra cố định 9:16, canvas 1080×1920. Nền video chọn trong dialog tài
+  khoản, chỉ có 2 lựa chọn: **Nền đen** (`background_path=''`, `scale + pad`)
+  hoặc **Nền mờ** (`background_path='blur'`: `split` video, nhánh nền scale
+  phủ kín khung + `gblur` rồi overlay video gốc ở giữa). Nền mờ chạy CPU.
+  Mặc định CPU `libx264 -crf 18 -pix_fmt yuv420p`.
 - Bộ mã hóa chọn ở **Cài đặt → Hệ thống**: `auto` (dò CUDA/QSV/AMF rồi
   fallback CPU), `cuda` (CUDA CQ23), `cuda_cq27`, `cuda_cq27_max`
   (CQ27 + maxrate 2.5M/bufsize 5M), `cpu` (libx264), `intel` (h264_qsv),

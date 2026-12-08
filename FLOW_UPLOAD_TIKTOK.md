@@ -85,12 +85,13 @@ Chạy trước mỗi lần thử upload của job tự động (không áp cho 
 
 ## 6b. Dùng lại tab giữa các phần
 
-Sau khi đăng thành công, tab `tiktokstudio` được giữ nguyên. Phần/video
-tiếp theo của cùng profile bấm nút upload trên chính tab đó; không `goto` lại
-trang nội dung. Prewarm mở sẵn tab này trước khi xử lý xong nên upload không
-phải chờ tải trang. Kiểm tra đăng trùng (trước upload và khi poll xác nhận sau Post)
-đọc danh sách post trên chính tab content đó, không mở tab phụ rồi đóng. Tab
-chỉ bị đóng khi upload lỗi/OOM, khi URL sau đăng không phải content, hoặc
+Sau khi đăng thành công, app chờ tối đa 15 giây tab tự redirect về
+`https://www.tiktok.com/tiktokstudio/content` rồi giữ nguyên tab đó. Phần/video
+tiếp theo của cùng profile bấm nút upload trên chính tab đó (chỉ chờ
+`document.readyState == "complete"` chứ không `goto` lại trang nội dung).
+Prewarm mở sẵn tab này trước khi xử lý xong nên upload không phải chờ tải
+trang. Không thấy redirect trong 15 giây hoặc tab crash thì đóng tab. Tab
+chỉ bị đóng khi upload lỗi/OOM, khi hết 15 giây chờ redirect, hoặc khi
 profile bị đóng lúc tài khoản hết phần chờ; lần WebSub sau mở profile và tab mới.
 
 ## 6c. Không retry, lỗi dừng cả video

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 
 class Database:
@@ -105,6 +105,7 @@ class Database:
                 "overlay_enabled": "INTEGER",
                 "background_path": "TEXT NOT NULL DEFAULT ''",
                 "publish_enabled": "INTEGER",
+                "one_source_per_day": "INTEGER NOT NULL DEFAULT 0",
                 "ai_api_url": "TEXT NOT NULL DEFAULT ''",
                 "ai_api_key": "TEXT NOT NULL DEFAULT ''",
                 "ai_model": "TEXT NOT NULL DEFAULT ''",
@@ -116,6 +117,7 @@ class Database:
                 if name not in account_columns:
                     connection.execute(f"ALTER TABLE tiktok_accounts ADD COLUMN {name} {declaration}")
             source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(channel_route_sources)")}
+            had_source_active = "active" in source_columns
             source_additions = {
                 "segment_seconds": "INTEGER",
                 "zoom_percent": "INTEGER NOT NULL DEFAULT 100",
@@ -129,6 +131,7 @@ class Database:
                 "zoom_height_percent": "INTEGER NOT NULL DEFAULT 100",
                 "trim_start_seconds": "INTEGER NOT NULL DEFAULT 0",
                 "trim_end_seconds": "INTEGER NOT NULL DEFAULT 0",
+                "active": "INTEGER NOT NULL DEFAULT 1",
             }
             if "video_type" not in source_columns:
                 # Per-channel speed was unused before this migration; existing
@@ -137,6 +140,13 @@ class Database:
             for name, declaration in source_additions.items():
                 if name not in source_columns:
                     connection.execute(f"ALTER TABLE channel_route_sources ADD COLUMN {name} {declaration}")
+            if not had_source_active:
+                # The old toggle paused the whole YouTube channel; every account
+                # following it was paused too, so inherit that state per source.
+                connection.execute(
+                    """UPDATE channel_route_sources SET active=COALESCE(
+                         (SELECT c.active FROM channels c
+                          WHERE c.channel_id=channel_route_sources.channel_id),1)""")
             if "follow_account" not in source_columns:
                 # Rows with a custom speed used to inherit zoom/trim from the
                 # account; snapshot those values so the new flag keeps behavior.
