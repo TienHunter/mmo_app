@@ -1927,40 +1927,48 @@ class ProcessHandler:
             command += ["-vf", ",".join(video_filters)]
         if speed_changed:
             command += ["-af", self.audio_speed_filter(options.speed)]
+        cuda_graph: str | None = None
+        if encoder_name.startswith("cuda") and not use_background and not overlay_fallback:
+            if use_blur:
+                cuda_graph = self.cuda_blur_video_filter(
+                    options, caption=bool(caption_image),
+                    caption_x=caption_x, caption_y=caption_y)
+            elif base_video_filter:
+                cuda_filter = self.cuda_video_filter(
+                    options.aspect_ratio, zoom_width, zoom_height)
+                if cuda_filter:
+                    speed_prefix = (
+                        f"setpts=PTS/{options.speed:.6g}," if speed_changed else "")
+                    if caption_image:
+                        cuda_graph = (
+                            f"[1:v]format=nv12,hwupload_cuda[cap];"
+                            f"[0:v]{speed_prefix}{cuda_filter}[base];"
+                            f"[base][cap]overlay_cuda={caption_x}:{caption_y}[v]"
+                        )
+                    else:
+                        cuda_graph = f"[0:v]{speed_prefix}{cuda_filter}[v]"
         cuda_command: list[str] | None = None
-        if encoder_name.startswith("cuda") and not use_background and not use_blur and not overlay_fallback and base_video_filter:
-            cuda_filter = self.cuda_video_filter(
-                options.aspect_ratio, zoom_width, zoom_height)
-            if cuda_filter:
-                cuda_command = [
-                    self.settings.media_binary("ffmpeg"), "-y",
-                    "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-                    "-ss", str(start),
-                ]
-                if length is not None:
-                    cuda_command += ["-t", str(length)]
-                cuda_command += ["-i", str(source)]
-                if caption_image:
-                    cuda_command += ["-loop", "1", "-i", str(caption_image)]
-                speed_prefix = (
-                    f"setpts=PTS/{options.speed:.6g}," if speed_changed else "")
-                if caption_image:
-                    graph = (
-                        f"[1:v]format=nv12,hwupload_cuda[cap];"
-                        f"[0:v]{speed_prefix}{cuda_filter}[base];"
-                        f"[base][cap]overlay_cuda={caption_x}:{caption_y}[v]"
-                    )
-                else:
-                    graph = f"[0:v]{speed_prefix}{cuda_filter}[v]"
-                cuda_command += ["-filter_complex", graph, "-map", "[v]", "-map", "0:a?"]
-                if speed_changed:
-                    cuda_command += ["-af", self.audio_speed_filter(options.speed)]
-                if length is not None:
-                    cuda_command += ["-t", str(max(0.1, float(length) / options.speed))]
-                elif caption_image:
-                    cuda_command += ["-shortest"]
-                cuda_command += ["-c:v", codec, *codec_args, "-c:a", "aac",
-                                 "-movflags", "+faststart", str(destination)]
+        if cuda_graph:
+            cuda_command = [
+                self.settings.media_binary("ffmpeg"), "-y",
+                "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+                "-ss", str(start),
+            ]
+            if length is not None:
+                cuda_command += ["-t", str(length)]
+            cuda_command += ["-i", str(source)]
+            if caption_image:
+                cuda_command += ["-loop", "1", "-i", str(caption_image)]
+            cuda_command += ["-filter_complex", cuda_graph,
+                             "-map", "[v]", "-map", "0:a?"]
+            if speed_changed:
+                cuda_command += ["-af", self.audio_speed_filter(options.speed)]
+            if length is not None:
+                cuda_command += ["-t", str(max(0.1, float(length) / options.speed))]
+            elif caption_image:
+                cuda_command += ["-shortest"]
+            cuda_command += ["-c:v", codec, *codec_args, "-c:a", "aac",
+                             "-movflags", "+faststart", str(destination)]
         output_args = ["-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(destination)]
         output_seconds = float(length) / options.speed if length is not None else None
         # GPU/CPU encode normally finishes within a few times the output length.
@@ -2209,8 +2217,13 @@ class ProcessHandler:
 
     @classmethod
     def cuda_video_filter(cls, aspect_ratio: str, zoom_percent: int = 100,
-                          zoom_height_percent: int | None = None) -> str:
-        """GPU filter chain; crop/pad fall back to CPU only when zoom needs cropping."""
+                          zoom_height_percent: int | None = None,
+                          pad: bool = True) -> str:
+        """GPU filter chain; crop/pad fall back to CPU only when zoom needs cropping.
+
+        ``pad=False`` keeps the frame at its fitted size so it can sit on the
+        blurred background instead of covering it with black bars.
+        """
         size = cls.ASPECT_SIZES.get(aspect_ratio)
         if not size:
             return ""
@@ -2222,28 +2235,66 @@ class ProcessHandler:
         if abs(zoom_width - zoom_height) < 0.0001:
             target_width = max(2, int(width * zoom_width) // 2 * 2)
             target_height = max(2, int(height * zoom_height) // 2 * 2)
+            chain = (
+                f"scale_cuda={target_width}:{target_height}:force_original_aspect_ratio=decrease")
             if zoom_width <= 1.0:
-                return (
-                    f"scale_cuda={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-                    f"pad_cuda={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
-                )
-            return (
-                f"scale_cuda={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-                f"hwdownload,format=nv12,"
-                f"crop=min(iw\\,{width}):min(ih\\,{height}):(iw-ow)/2:(ih-oh)/2,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,hwupload_cuda"
-            )
+                if pad:
+                    chain += f",pad_cuda={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+                return chain + ",setsar=1"
+            chain += (
+                f",hwdownload,format=nv12,"
+                f"crop=min(iw\\,{width}):min(ih\\,{height}):(iw-ow)/2:(ih-oh)/2")
+            if pad:
+                chain += f",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+            return chain + ",setsar=1,hwupload_cuda"
         zoom_width_expr = (
             "2" if zoom_width == 0 else f"trunc(iw*{zoom_width:.6g}/2)*2")
         zoom_height_expr = (
             "2" if zoom_height == 0 else f"trunc(ih*{zoom_height:.6g}/2)*2")
-        return (
+        chain = (
             f"scale_cuda={width}:{height}:force_original_aspect_ratio=decrease,"
             f"hwdownload,format=nv12,"
             f"scale={zoom_width_expr}:{zoom_height_expr},"
-            f"crop=min(iw\\,{width}):min(ih\\,{height}):(iw-ow)/2:(ih-oh)/2,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,hwupload_cuda"
+            f"crop=min(iw\\,{width}):min(ih\\,{height}):(iw-ow)/2:(ih-oh)/2")
+        if pad:
+            chain += f",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+        return chain + ",setsar=1,hwupload_cuda"
+
+    # Blur at 1/6 of the canvas keeps a single scale_cuda per branch; chaining
+    # two scale_cuda gives green frames on the current ffmpeg build.
+    CUDA_BLUR_DIVISOR = 6
+
+    @classmethod
+    def cuda_blur_video_filter(cls, options: ProcessingOptions, caption: bool = False,
+                               caption_x: int = 0, caption_y: int = 0) -> str:
+        """Blurred background on CUDA with the small gblur on the CPU.
+
+        The background is scaled down on the GPU, downloaded as a tiny frame,
+        blurred and upscaled on the CPU, then uploaded again for overlay_cuda.
+        """
+        width, height = cls.ASPECT_SIZES[options.aspect_ratio]
+        zoom_width, zoom_height = options.zoom_pair()
+        small_width = max(2, width // cls.CUDA_BLUR_DIVISOR // 2 * 2)
+        small_height = max(2, height // cls.CUDA_BLUR_DIVISOR // 2 * 2)
+        # Same final blur as the CPU branch (sigma=8 at 1/4 resolution).
+        sigma = 8.0 * small_width / max(1, width // 4)
+        speed_prefix = (
+            f"setpts=PTS/{options.speed:.6g},"
+            if abs(options.speed - 1.0) > 0.001 else "")
+        merged = (
+            f"[0:v]{speed_prefix}split=2[bg0][fg0];"
+            f"[bg0]scale_cuda={small_width}:{small_height}:force_original_aspect_ratio=increase,"
+            f"hwdownload,format=nv12,crop={small_width}:{small_height},"
+            f"gblur=sigma={sigma:.2f},"
+            f"scale={width}:{height}:flags=bilinear,setsar=1,format=nv12,hwupload_cuda[bg];"
+            f"[fg0]{cls.cuda_video_filter(options.aspect_ratio, zoom_width, zoom_height, pad=False)}[fg];"
+            f"[bg][fg]overlay_cuda=(W-w)/2:(H-h)/2"
         )
+        if caption:
+            merged += (
+                f"[base];[1:v]format=nv12,hwupload_cuda[cap];"
+                f"[base][cap]overlay_cuda={caption_x}:{caption_y}")
+        return merged + "[v]"
 
     @classmethod
     def scaled_video_box(cls, source_dimensions: tuple[int, int] | None, aspect_ratio: str,

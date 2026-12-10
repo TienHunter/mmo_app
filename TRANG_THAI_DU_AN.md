@@ -356,13 +356,18 @@ chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
 - Đầu ra cố định 9:16, canvas 1080×1920. Nền video chọn trong dialog tài
   khoản, chỉ có 2 lựa chọn: **Nền đen** (`background_path=''`, `scale + pad`)
   hoặc **Nền mờ** (`background_path='blur'`: `split` video, nhánh nền scale
-  phủ kín khung + `gblur` rồi overlay video gốc ở giữa). Nền mờ chạy CPU.
-  Mặc định CPU `libx264 -crf 18 -pix_fmt yuv420p`.
+  phủ kín khung + `gblur` rồi overlay video gốc ở giữa). Nền mờ chạy CPU;
+  riêng encoder `cuda*` dùng pipeline hybrid: NVDEC, `scale_cuda` nhánh nền
+  xuống 1/6 canvas (180×320 với 9:16), `hwdownload` rồi crop + `gblur` trên
+  khung nhỏ, scale CPU lên canvas, `hwupload_cuda`, `overlay_cuda` video
+  gốc/caption, encode NVENC. Mỗi nhánh chỉ một `scale_cuda`; lỗi CUDA vẫn
+  fallback CPU. Mặc định CPU `libx264 -crf 18 -pix_fmt yuv420p`.
 - Bộ mã hóa chọn ở **Cài đặt → Hệ thống**: `auto` (dò CUDA/QSV/AMF rồi
   fallback CPU), `cuda` (CUDA CQ23), `cuda_cq27`, `cuda_cq27_max`
   (CQ27 + maxrate 2.5M/bufsize 5M), `cpu` (libx264), `intel` (h264_qsv),
-  `amd` (h264_amf). Các mức `cuda*` dùng full pipeline GPU; lỗi thì tự chạy
-  lại bằng CPU. Giá trị cũ `nvidia` được map sang `cuda`.
+  `amd` (h264_amf). Các mức `cuda*` dùng full pipeline GPU (kể cả nền mờ
+  hybrid); lỗi thì tự chạy lại bằng CPU. Giá trị cũ `nvidia` được map sang
+  `cuda`.
   Zoom >100 hoặc zoom rộng/cao lệch dùng GPU scale rồi hwdownload để crop/pad
   CPU, sau đó hwupload lại. Caption CUDA là nền trắng không bo góc (NV12);
   CPU giữ bo góc.

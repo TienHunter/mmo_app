@@ -3419,6 +3419,82 @@ INSERT INTO tiktok_accounts(id,name,publish_enabled) VALUES (1,'A',0),(2,'B',NUL
         self.assertIn("scale=trunc(iw*1/2)*2:trunc(ih*1.4/2)*2", filter_text)
         self.assertIn("hwupload_cuda", filter_text)
 
+    def test_cuda_video_filter_without_pad_keeps_fitted_frame(self):
+        filter_text = ProcessHandler.cuda_video_filter("9:16", 100, pad=False)
+        self.assertIn(
+            "scale_cuda=1080:1920:force_original_aspect_ratio=decrease",
+            filter_text)
+        self.assertNotIn("pad_cuda", filter_text)
+        self.assertNotIn("pad=", filter_text)
+
+    def test_cuda_blur_graph_places_caption_with_overlay_cuda(self):
+        graph = ProcessHandler.cuda_blur_video_filter(
+            services.ProcessingOptions(
+                60, "9:16", 100, 1.0, services.BLUR_BACKGROUND),
+            caption=True, caption_x=12, caption_y=345)
+        self.assertIn("[1:v]format=nv12,hwupload_cuda[cap]", graph)
+        self.assertIn("[base][cap]overlay_cuda=12:345[v]", graph)
+
+    def test_cuda_blur_uses_tiny_cpu_blur_and_cuda_overlay(self):
+        source = Path(self.temp.name) / "source.mp4"
+        destination = Path(self.temp.name) / "blur-cuda.mp4"
+        source.write_bytes(b"source")
+        self.settings.video_encoder = "cuda"
+        calls = []
+        original = services.run_tracked
+        try:
+            services.run_tracked = lambda command, **kwargs: calls.append(command)
+            ProcessHandler(self.db, self.settings)._render(
+                source, destination, 0, 30, "Title", 1, 1,
+                services.ProcessingOptions(
+                    60, "9:16", 100, 1.0, services.BLUR_BACKGROUND),
+            )
+        finally:
+            services.run_tracked = original
+        self.assertEqual(1, len(calls))
+        text = " ".join(calls[0])
+        self.assertIn("-hwaccel cuda", text)
+        self.assertIn(
+            "scale_cuda=180:320:force_original_aspect_ratio=increase", text)
+        self.assertIn("hwdownload,format=nv12,crop=180:320", text)
+        self.assertIn("gblur=sigma=5.33", text)
+        self.assertIn("scale=1080:1920:flags=bilinear", text)
+        self.assertIn("format=nv12,hwupload_cuda", text)
+        self.assertIn("overlay_cuda=(W-w)/2:(H-h)/2", text)
+        self.assertIn("h264_nvenc", text)
+        self.assertEqual(2, text.count("scale_cuda="))
+        self.assertNotIn("pad_cuda", text)
+        self.assertNotIn("pad=", text)
+
+    def test_cuda_blur_failure_falls_back_to_cpu_blur(self):
+        source = Path(self.temp.name) / "source.mp4"
+        destination = Path(self.temp.name) / "blur-fallback.mp4"
+        source.write_bytes(b"source")
+        self.settings.video_encoder = "cuda"
+        calls = []
+        original = services.run_tracked
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            if len(calls) == 1:
+                raise services.subprocess.CalledProcessError(1, command)
+
+        try:
+            services.run_tracked = fake_run
+            ProcessHandler(self.db, self.settings)._render(
+                source, destination, 0, 30, "Title", 1, 1,
+                services.ProcessingOptions(
+                    60, "9:16", 100, 1.0, services.BLUR_BACKGROUND),
+            )
+        finally:
+            services.run_tracked = original
+        self.assertEqual(2, len(calls))
+        self.assertIn("overlay_cuda", " ".join(calls[0]))
+        self.assertIn("h264_nvenc", " ".join(calls[0]))
+        self.assertIn("gblur", " ".join(calls[1]))
+        self.assertIn("libx264", calls[1])
+        self.assertNotIn("-hwaccel", " ".join(calls[1]))
+
     def test_cuda_failure_falls_back_to_cpu_render(self):
         source = Path(self.temp.name) / "source.mp4"
         destination = Path(self.temp.name) / "fallback.mp4"
