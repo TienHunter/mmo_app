@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 class Database:
@@ -116,6 +116,11 @@ class Database:
             for name, declaration in account_additions.items():
                 if name not in account_columns:
                     connection.execute(f"ALTER TABLE tiktok_accounts ADD COLUMN {name} {declaration}")
+            if not connection.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version=18").fetchone():
+                # 18: trial phase over; every existing account may let the app
+                # press Đăng. A later explicit off is kept (gate runs once).
+                connection.execute("UPDATE tiktok_accounts SET publish_enabled=1")
             source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(channel_route_sources)")}
             had_source_active = "active" in source_columns
             source_additions = {

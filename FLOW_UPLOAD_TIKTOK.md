@@ -108,15 +108,27 @@ vẫn được claim và đăng bình thường. Muốn đăng lại video đã 
 
 ## 7. Nhập caption/hashtag
 
+- Caption nhập ngay sau khi chọn file để chạy song song lúc video đang tải
+  lên. Editor TikTok re-render theo tiến độ upload và có thể làm rơi đoạn cuối
+  vừa nhập (lỗi từng gặp: thiếu hashtag cuối caption). Không nhập lại: lệch
+  thì chỉ log WARNING rồi vẫn đăng.
 - Editor ưu tiên `.public-DraftEditor-content`, sau đó các selector
   `[contenteditable="true"]`/`textarea` như cũ.
-- Chữ thường nhập bằng `keyboard.insert_text` (một input event/đoạn, `Enter`
-  giữa các dòng), không gõ từng ký tự.
-- Mỗi hashtag nhập nguyên cụm một lần (`#DineroInfinito`, ...), rồi click
-  option có text khớp đúng hashtag đó (casefold); không lấy option đầu
-  tiên/option khác.
+- Caption nhập theo từng đoạn chữ/hashtag bằng `keyboard.insert_text` (một
+  input event/đoạn), `Enter` giữa các dòng. Sau mỗi đoạn, đọc lại `inner_text`
+  và chờ Draft.js commit xong (tối đa 2 giây) mới nhập đoạn kế tiếp.
+- Mỗi hashtag nhập nguyên cụm, chờ chữ commit, rồi click option có text khớp
+  đúng hashtag (casefold); không lấy option đầu tiên/option khác. Sau đó chờ
+  Draft.js commit và bấm `Escape` đóng popup.
+- Không Backspace/retype hashtag khi không thấy gợi ý: thao tác đó chạy đua
+  với state Draft.js và làm rơi chữ (lỗi từng gặp: mất cả đoạn caption hoặc
+  chỉ còn hashtag cuối). Không thấy option khớp thì giữ text đã nhập và log
+  WARNING.
 - Sau khi nhập, đọc lại `inner_text`, so khớp với caption dự định; lệch thì
-  báo lỗi "caption sau khi nhập không khớp" và không bấm Post.
+  đọc lại trong 3 giây (`TIKTOK_CAPTION_VERIFY_SECONDS`); vẫn lệch thì log
+  WARNING "caption sau khi nhập không khớp nội dung cần đăng; cần ..., hiện
+  tại ... Vẫn đăng video." và vẫn bấm Post, không chặn job (video đã tải lên
+  xong).
 
 ## 8. Bấm Post
 

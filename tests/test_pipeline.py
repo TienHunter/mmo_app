@@ -2080,6 +2080,30 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
                 "SELECT active FROM channel_route_sources").fetchone()["active"]
         self.assertEqual(0, active)
 
+    def test_migration_enables_publish_for_existing_accounts_once(self):
+        path = Path(self.temp.name) / "publish_default.db"
+        raw = sqlite3.connect(path)
+        raw.executescript(
+            """
+CREATE TABLE tiktok_accounts(id INTEGER PRIMARY KEY, name TEXT, publish_enabled INTEGER);
+INSERT INTO tiktok_accounts(id,name,publish_enabled) VALUES (1,'A',0),(2,'B',NULL);
+"""
+        )
+        raw.commit()
+        raw.close()
+        Database(path).migrate()
+        with Database(path).connect() as connection:
+            values = [row[0] for row in connection.execute(
+                "SELECT publish_enabled FROM tiktok_accounts ORDER BY id")]
+        self.assertEqual([1, 1], values)
+        with Database(path).connect() as connection:
+            connection.execute("UPDATE tiktok_accounts SET publish_enabled=0 WHERE id=1")
+        Database(path).migrate()
+        with Database(path).connect() as connection:
+            values = [row[0] for row in connection.execute(
+                "SELECT publish_enabled FROM tiktok_accounts ORDER BY id")]
+        self.assertEqual([0, 1], values)
+
     def test_channel_can_be_shared_by_two_accounts(self):
         with self.db.connect() as connection:
             first = connection.execute(
@@ -4944,26 +4968,25 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
         original_click = UploadHandler._human_click
 
         class FakeKeyboard:
-            def __init__(self):
+            def __init__(self, editor):
+                self.editor = editor
                 self.inserted = []
 
             def insert_text(self, text):
                 self.inserted.append(text)
+                self.editor.text += text
 
         class FakeEditor:
-            def __init__(self, text):
-                self.text = text
+            def __init__(self):
+                self.text = "old caption"
                 self.pressed = []
-                self.typed = []
 
             def press(self, key):
                 self.pressed.append(key)
-
-            def type(self, text, delay=0):
-                self.typed.append(text)
-
-            def evaluate(self, script):
-                pass
+                if key == "Backspace":
+                    self.text = ""
+                elif key == "Enter":
+                    self.text += "\n"
 
             def inner_text(self, timeout=None):
                 return self.text
@@ -4990,8 +5013,8 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
                 return self.items[index]
 
         class FakePage:
-            def __init__(self):
-                self.keyboard = FakeKeyboard()
+            def __init__(self, editor):
+                self.keyboard = FakeKeyboard(editor)
 
             def locator(self, selector):
                 return Options()
@@ -5000,21 +5023,21 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
         try:
             UploadHandler._human_click = staticmethod(
                 lambda page, locator, timeout=10_000: clicks.append(locator.text))
-            page = FakePage()
-            editor = FakeEditor("Tiêu đề video\n#tik #viral")
+            editor = FakeEditor()
+            page = FakePage(editor)
             logs = []
             UploadHandler._fill_tiktok_caption(
                 page, editor, "Tiêu đề video\n#tik #viral", log=logs.append)
         finally:
             UploadHandler._human_click = original_click
         self.assertEqual(["Control+A", "Backspace"], editor.pressed[:2])
+        self.assertEqual(1, editor.pressed.count("Backspace"))
         self.assertIn("Enter", editor.pressed)
+        self.assertIn("Escape", editor.pressed)
         self.assertEqual(
             ["Tiêu đề video", "#tik", " ", "#viral"], page.keyboard.inserted)
-        self.assertEqual([], editor.typed)
         self.assertEqual(["#tik 450K", "#viral 9.1M"], clicks)
         self.assertIn("TikTok: đã nhập caption và hashtag (2/2 hashtag)", logs)
-        self.assertNotIn("TikTok: đã chọn hashtag #tik", logs)
 
     def test_tiktok_content_page_waits_for_load_event(self):
         class FakePage:
@@ -5080,7 +5103,7 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
                 crashed, timeout=5_000, crash_state={"crashed": True}))
         self.assertEqual(0, crashed.waits)
 
-    def test_tiktok_caption_mismatch_blocks_posting(self):
+    def test_tiktok_caption_mismatch_logs_warning_and_still_posts(self):
         class FakeKeyboard:
             def insert_text(self, text):
                 pass
@@ -5111,9 +5134,22 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
             def wait_for_timeout(self, milliseconds):
                 pass
 
-        with self.assertRaisesRegex(RuntimeError, "không khớp"):
+        original_settle = UploadHandler.TIKTOK_CAPTION_SETTLE_SECONDS
+        original_verify = UploadHandler.TIKTOK_CAPTION_VERIFY_SECONDS
+        UploadHandler.TIKTOK_CAPTION_SETTLE_SECONDS = 0.001
+        UploadHandler.TIKTOK_CAPTION_VERIFY_SECONDS = 0
+        logs = []
+        try:
             UploadHandler._fill_tiktok_caption(
-                FakePage(), FakeEditor(), "Tiêu đề video\n#tik #viral")
+                FakePage(), FakeEditor(), "Tiêu đề video\n#tik #viral",
+                log=logs.append)
+        finally:
+            UploadHandler.TIKTOK_CAPTION_SETTLE_SECONDS = original_settle
+            UploadHandler.TIKTOK_CAPTION_VERIFY_SECONDS = original_verify
+        self.assertTrue(any(
+            "caption sau khi nhập không khớp nội dung cần đăng" in item
+            for item in logs))
+        self.assertTrue(any("Vẫn đăng video" in item for item in logs))
 
     def test_tiktok_caption_verify_retries_until_editor_settles(self):
         class Editor:
@@ -5126,8 +5162,8 @@ INSERT INTO channel_route_sources(route_id,channel_id,source_url)
                     "Tiêu đề video\n#tik #viral"
                     if self.calls >= 2 else "Tiêu đề video")
 
-        UploadHandler._verify_tiktok_caption(
-            Editor(), "Tiêu đề video\n#tik #viral")
+        self.assertTrue(UploadHandler._verify_tiktok_caption(
+            Editor(), "Tiêu đề video\n#tik #viral"))
 
     def test_tiktok_upload_prefers_hidden_video_file_input(self):
         class FakeInput:

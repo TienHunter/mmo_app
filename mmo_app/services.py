@@ -3445,6 +3445,8 @@ class UploadHandler:
                     editor = UploadHandler._find_tiktok_caption_editor(
                         page, timeout=upload_timeout, crash_state=crash_state)
                     UploadHandler._human_click(page, editor)
+                    # Type while the video uploads to hide the wait; a chunk the
+                    # editor drops is only logged, never retyped.
                     UploadHandler._fill_tiktok_caption(page, editor, caption, log=emit)
                     post = UploadHandler._find_tiktok_post_button(page)
                     UploadHandler._wait_for_tiktok_video_ready(
@@ -3853,25 +3855,39 @@ class UploadHandler:
             locator.click()
 
     @staticmethod
-    def _move_caption_caret_to_end(editor) -> None:
-        """Hashtag suggestion clicks can move Draft.js caret; force it to the end."""
+    def _normalize_caption(value) -> str:
+        return " ".join(
+            str(value or "").replace("​", "").replace("﻿", "").split())
+
+    @staticmethod
+    def _focus_caption_end(editor) -> None:
+        """Focus the editor and put the caret at the end with a real key event."""
         try:
-            # Real key event so Draft.js updates its EditorState selection.
             editor.press("Control+End")
         except Exception:
             pass
-        evaluate = getattr(editor, "evaluate", None)
-        if not evaluate:
-            return
-        try:
-            evaluate(
-                "el => { el.focus();"
-                " const r = document.createRange();"
-                " r.selectNodeContents(el); r.collapse(false);"
-                " const s = window.getSelection();"
-                " s.removeAllRanges(); s.addRange(r); }")
-        except Exception:
-            pass
+
+    TIKTOK_CAPTION_SETTLE_SECONDS = 2.0
+
+    @staticmethod
+    def _wait_tiktok_caption_prefix(editor, expected: str,
+                                    timeout: float | None = None) -> bool:
+        """Wait until Draft.js has committed the text typed so far."""
+        expected_text = UploadHandler._normalize_caption(expected)
+        if timeout is None:
+            timeout = UploadHandler.TIKTOK_CAPTION_SETTLE_SECONDS
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                actual = UploadHandler._normalize_caption(
+                    editor.inner_text(timeout=2_000))
+            except Exception:
+                return False
+            if actual == expected_text:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
     @staticmethod
     def _fill_tiktok_caption(page, editor, caption: str, log: Callable[[str], None] | None = None) -> None:
@@ -3885,52 +3901,72 @@ class UploadHandler:
         pattern = re.compile(r"#[^\s#]+")
         total_tags = len(pattern.findall(caption))
         selected_tags = 0
+        typed_text = ""
         lines = caption.split("\n")
         for line_index, line in enumerate(lines):
             position = 0
             for match in pattern.finditer(line):
                 literal = line[position:match.start()]
                 if literal:
-                    UploadHandler._move_caption_caret_to_end(editor)
+                    UploadHandler._focus_caption_end(editor)
                     page.keyboard.insert_text(literal)
+                    typed_text += literal
+                    if not UploadHandler._wait_tiktok_caption_prefix(
+                            editor, typed_text):
+                        emit(
+                            "TikTok: Draft.js chưa cập nhật kịp đoạn caption "
+                            f"trước {match.group(0)}")
                 tag = match.group(0)
-                UploadHandler._move_caption_caret_to_end(editor)
-                # Insert the whole hashtag at once, then take its suggestion.
+                UploadHandler._focus_caption_end(editor)
                 page.keyboard.insert_text(tag)
-                selected = UploadHandler._select_hashtag_suggestion(page, tag)
-                if not selected:
-                    # Pure text insertion can skip TikTok's mention trigger.
-                    # Retype with a real '#' key press, then insert the rest
-                    # as one chunk (still no per-character typing).
-                    for _ in range(len(tag)):
-                        editor.press("Backspace")
-                    UploadHandler._move_caption_caret_to_end(editor)
-                    editor.type("#", delay=0)
-                    page.keyboard.insert_text(tag[1:])
+                typed_text += tag
+                selected = False
+                # Click the suggestion only after Draft.js has committed the
+                # tag. Clicking against stale state is what wiped caption text.
+                # Never backspace/retype the tag: that also drops text.
+                if UploadHandler._wait_tiktok_caption_prefix(
+                        editor, typed_text):
                     selected = UploadHandler._select_hashtag_suggestion(
                         page, tag)
-                if selected:
-                    selected_tags += 1
+                    if selected:
+                        selected_tags += 1
+                        if not UploadHandler._wait_tiktok_caption_prefix(
+                                editor, typed_text, timeout=3.0):
+                            emit(
+                                "TikTok: Draft.js chưa cập nhật kịp sau khi "
+                                f"chọn hashtag {tag}")
                 else:
                     emit(
+                        "TikTok: Draft.js chưa cập nhật kịp hashtag "
+                        f"{tag}; không click gợi ý")
+                if not selected:
+                    emit(
                         f"TikTok: không thấy gợi ý khớp {tag}; giữ text đã nhập")
-                UploadHandler._move_caption_caret_to_end(editor)
+                try:
+                    # Close the popup so the next chunk is not typed into it.
+                    editor.press("Escape")
+                except Exception:
+                    pass
                 position = match.end()
             tail = line[position:]
             if tail:
-                UploadHandler._move_caption_caret_to_end(editor)
+                UploadHandler._focus_caption_end(editor)
                 page.keyboard.insert_text(tail)
+                typed_text += tail
+                if not UploadHandler._wait_tiktok_caption_prefix(
+                        editor, typed_text):
+                    emit("TikTok: Draft.js chưa cập nhật kịp cuối dòng caption")
             if line_index < len(lines) - 1:
-                UploadHandler._move_caption_caret_to_end(editor)
+                UploadHandler._focus_caption_end(editor)
                 editor.press("Enter")
-        try:
-            editor.press("Escape")
-        except Exception:
-            pass
+                typed_text += "\n"
+                if not UploadHandler._wait_tiktok_caption_prefix(
+                        editor, typed_text):
+                    emit("TikTok: Draft.js chưa cập nhật kịp dòng mới caption")
         emit(
             "TikTok: đã nhập caption và hashtag"
             + (f" ({selected_tags}/{total_tags} hashtag)" if total_tags else ""))
-        UploadHandler._verify_tiktok_caption(editor, caption)
+        UploadHandler._verify_tiktok_caption(editor, caption, log=emit)
 
     @staticmethod
     def _select_hashtag_suggestion(page, tag: str,
@@ -3981,18 +4017,21 @@ class UploadHandler:
                 time.sleep(0.2)
         return False
 
-    TIKTOK_CAPTION_VERIFY_SECONDS = 1.5
+    TIKTOK_CAPTION_VERIFY_SECONDS = 3.0
 
     @staticmethod
-    def _verify_tiktok_caption(editor, caption: str) -> None:
-        """Refuse to post if the editor text is not the caption we built.
+    def _verify_tiktok_caption(editor, caption: str,
+                               log: Callable[[str], None] | None = None) -> bool:
+        """Check the editor holds the caption we built, without blocking Post.
 
         Draft.js can expose a partial text right after editing, so re-read for
-        a short window before treating the mismatch as real.
+        a short window before treating the mismatch as real. The video is
+        already uploaded at this point, so a real mismatch is only logged.
         """
+        emit = log or (lambda _message: None)
+
         def normalize(value) -> str:
-            return " ".join(
-                str(value or "").replace("​", "").replace("﻿", "").split())
+            return UploadHandler._normalize_caption(value)
 
         expected = normalize(caption)
         deadline = (
@@ -4001,13 +4040,14 @@ class UploadHandler:
             try:
                 actual = normalize(editor.inner_text(timeout=2_000))
             except Exception:
-                return
+                return True
             if actual == expected:
-                return
+                return True
             if time.monotonic() >= deadline:
-                raise RuntimeError(
+                emit(
                     "TikTok: caption sau khi nhập không khớp nội dung cần đăng; "
-                    f"cần {expected!r}, hiện tại {actual!r}")
+                    f"cần {expected!r}, hiện tại {actual!r}. Vẫn đăng video.")
+                return False
             time.sleep(0.2)
 
     @staticmethod

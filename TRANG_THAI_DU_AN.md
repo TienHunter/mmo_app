@@ -157,15 +157,18 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
     đều ghi ERROR với thông điệp nêu bước và số giây chờ, không chỉ hiện toast.
     Riêng lần mở trang `tiktokstudio/upload` đầu tiên có thể chậm vì VPN, đặt
     timeout load trang **180 giây** (`TIKTOK_PAGE_LOAD_TIMEOUT_MS`).
-  - Ô caption ưu tiên `.public-DraftEditor-content`. Phần chữ thường nhập bằng
-    `keyboard.insert_text` (một input event/đoạn, `Enter` giữa các dòng) để
-    không gõ từng ký tự. Mỗi hashtag nhập nguyên cụm trong một input event
-    (`#DineroInfinito`, ...), sau đó chỉ click option có text **khớp đúng
-    hashtag** (so casefold); không click option đầu tiên, không tự thay bằng
-    hashtag khác. Sau khi nhập, app
-    đọc lại `inner_text` và so với caption dự định; lệch thì đọc lại trong
-    1,5 giây (`TIKTOK_CAPTION_VERIFY_SECONDS`) vì Draft.js có thể trả text dở
-    dang; vẫn lệch thì ném lỗi, không bấm Post.
+  - Ô caption ưu tiên `.public-DraftEditor-content`; caption nhập ngay sau
+    khi chọn file, song song lúc video tải lên. Caption nhập theo từng đoạn
+    chữ/hashtag bằng `keyboard.insert_text`, `Enter` giữa các dòng. Sau mỗi
+    đoạn, app đọc lại `inner_text` và chờ Draft.js commit xong mới nhập đoạn
+    kế tiếp. Với hashtag, chỉ click option có text **khớp đúng hashtag** (so
+    casefold) sau khi chữ đã commit; không click option đầu tiên/option khác.
+    Không Backspace/retype hashtag: thao tác đó tranh chấp state Draft.js và
+    làm mất chữ. Sau mỗi hashtag bấm `Escape` đóng popup.
+  - Editor re-render theo tiến độ upload và có thể làm rơi chữ vừa nhập.
+    Không nhập lại: cuối bước nhập app so `inner_text` với caption dự định;
+    lệch thì ghi WARNING (cần ..., hiện tại ...) rồi vẫn bấm Post: video đã
+    tải lên xong, không để lỗi caption chặn job.
   - Đặt file vào `input[type=file]` qua **CDP `DOM.setFileInputFiles`**
     (`Runtime.evaluate` tìm input → `DOM.describeNode` lấy `backendNodeId`),
     giống cách AutomationTool (Rust) làm; chỉ fallback Playwright
@@ -219,7 +222,10 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 17`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 18`, migration tự chạy trong `Database.migrate()`.
+Migration 18 bật `publish_enabled=1` cho toàn bộ tài khoản hiện có một lần
+(qua giai đoạn test); tài khoản tạo mới mặc định **Cho phép app bấm Đăng** =
+bật, người dùng vẫn tắt lại được và lần migrate sau không ghi đè.
 
 Các cột quan trọng:
 
@@ -251,8 +257,10 @@ Các cột quan trọng:
   `scheduled_at`, `posted_at`, `created_at` (UTC; row cũ NULL thì UI fallback
   `media_items.updated_at`). `posting` = đã bấm Post lần đầu, chưa xác nhận.
 - `telegram_outbox`: hàng đợi gửi Telegram. Mỗi video nguồn + tài khoản sinh
-  đúng 2 dòng: `kind='posted'` (gửi ngay) và `kind='remind'` (hẹn sau 135
-  phút), `UNIQUE(media_item_id,account_id,kind)` chống trùng; `sent_at` NULL =
+  2 dòng `kind='posted'` (gửi ngay) và `kind='remind'` (hẹn sau 135 phút),
+  thêm tối đa 1 dòng `kind='retry'` cho các lần thử lại đăng (cập nhật và
+  gửi lại mỗi lần có phần mới đăng); `UNIQUE(media_item_id,account_id,kind)`
+  chống trùng; `sent_at` NULL =
   chưa gửi, lỗi ghi `attempts`/`error_message` và retry ở vòng quét sau.
 - Trang **Hàng đợi & lịch đăng** hiển thị cả video đã render nhưng chưa có
   `upload_tasks` (tài khoản route đang tắt) với trạng thái **Chưa xếp lịch**,
@@ -692,13 +700,22 @@ chung khóa này.
 
 - **Thông báo Telegram** (`mmo_app/telegram.py`): cấu hình chung ở
   Cài đặt → **Bot token** + **Chat ID** (để trống = tắt). Thread `telegram`
-  quét 30 giây/lần; khi đủ mọi phần của một video nguồn đã `completed`
-  (`is_test=0`), không còn job process `queued/leased/retry_wait` và không còn
-  task `pending/posting` của cặp video+tài khoản, app ghi 2 tin vào
+  quét 30 giây/lần; khi mọi phần của một video nguồn đã kết thúc (không còn
+  job process `queued/leased/retry_wait` của video, không còn job upload
+  `queued/leased/retry_wait` của cặp video+tài khoản) và có **ít nhất 1
+  phần** `completed` (`is_test=0`), app ghi 2 tin vào
   `telegram_outbox`: **Thông báo đã đăng** gửi ngay, **Thông báo kiểm tra**
-  hẹn sau 2 giờ 15 phút. Nội dung dùng tên + `tiktok_url` của tài khoản, `x` =
-  số phần đã đăng, giờ `HH:MM dd/mm/YYYY` (UTC+7). Gửi qua Bot API bằng
-  `urllib`; lỗi thì retry ở vòng sau. Chỉ tính task có `posted_at` từ
+  hẹn sau 2 giờ 15 phút. Nội dung dùng tên + `tiktok_url` của tài khoản:
+  `... đã đăng {x}/{y} phần thành công lúc HH:MM dd/mm/YYYY` (UTC+7), với
+  `x` = số phần `completed`, `y` = tổng số phần của cặp video+tài khoản
+  (gồm phần `cancelled`, kể cả phần bị hủy do lỗi upload), nên khi có phần
+  lỗi thì `x<y`. Khi người dùng bấm **Thử lại đăng** và có phần mới
+  `completed` sau tin trước, app ghi thêm tin **Thông báo đăng thử lại**
+  (`đã đăng thử lại {x}/{y} phần thành công`); các lần thử lại sau cập nhật
+  và gửi lại chính dòng `kind='retry'` thay vì thêm dòng mới. Gửi qua Bot
+  API bằng
+  `urllib`; lỗi thì retry ở vòng sau. Chỉ tạo tin cho video có ít nhất 1
+  phần `posted_at` từ
   `Settings.telegram_enabled_at` (đặt khi lưu cấu hình hoặc lần chạy đầu), nên
   video đăng trước khi bật không sinh tin. Mỗi lần `start()`,
   `purge_stale()` xóa tin chưa gửi không còn task completed sau mốc (dọn tin
@@ -708,7 +725,12 @@ chung khóa này.
   token/chat ID thay đổi: gửi 1 tin thử `Đã kết nối thông báo Telegram.`
   (thread riêng, không chặn UI; lỗi ghi vào Nhật ký), xóa các tin chưa gửi
   của cấu hình cũ và đặt lại mốc `telegram_enabled_at`; tin đã gửi giữ nguyên
-  để chống trùng.
+  để chống trùng. Cùng thread quét `job_events`: mọi event mới có level
+  `ERROR`/`WARNING` được gom thành **một tin** `Lỗi / Cảnh báo MMO App` mỗi
+  vòng 30 giây (mỗi event một dòng `[LEVEL] HH:MM dd/mm/YYYY nội dung`, cắt
+  500 ký tự/dòng) để không spam và không vượt giới hạn Bot API. Mốc là id
+  event lớn nhất lúc `start()`, nên lỗi cũ không gửi lại khi khởi động lại;
+  bỏ qua event `Gửi tin thử Telegram...` của chính bot.
 
 ## 10. WebSub / Cloudflare
 

@@ -16,9 +16,10 @@ API_URL = "https://api.telegram.org/bot{token}/sendMessage"
 POLL_SECONDS = 30
 REMIND_MINUTES = 135
 POSTED_HEADER = "Thông báo đã đăng"
+RETRY_HEADER = "Thông báo đăng thử lại"
 REMIND_HEADER = "Thông báo kiểm tra"
-ACTIVE_JOB_STATUSES = ("queued", "leased", "retry_wait")
-ACTIVE_TASK_STATUSES = ("pending", "posting")
+ALERT_HEADER = "Lỗi / Cảnh báo MMO App"
+ALERT_MAX_CHARS = 3800
 
 
 def format_local_time(value: str) -> str:
@@ -35,15 +36,16 @@ def format_local_time(value: str) -> str:
     return moment.astimezone(LOCAL_TZ).strftime("%H:%M %d/%m/%Y")
 
 
-def build_message(header: str, name: str, url: str, count: int,
+def build_message(header: str, name: str, url: str, posted: int, total: int,
                   posted_at: str) -> str:
+    verb = "đã đăng thử lại" if header == RETRY_HEADER else "đã đăng"
     if header == REMIND_HEADER:
         channel = f"kênh {name} {url}" if url else f"kênh {name}"
         suffix = " hãy kiểm tra"
     else:
         channel = f"kênh {name}: {url}" if url else f"kênh {name}"
         suffix = ""
-    return (f"{header}\n{channel} đã đăng {count} video "
+    return (f"{header}\n{channel} {verb} {posted}/{total} phần thành công "
             f"lúc {format_local_time(posted_at)}{suffix}")
 
 
@@ -63,11 +65,12 @@ def send_message(token: str, chat_id: str, text: str) -> None:
 
 
 class TelegramService:
-    """Queue one notification per uploaded source video and send the outbox.
+    """Queue one report per settled wave of a source video and send the outbox.
 
-    Upload and process workers run in parallel, so the queue is filled by a
-    poller instead of a completion hook: every part of a video is rendered
-    before its upload task exists, and the last upload may finish first.
+    Upload and process workers run in parallel and parts finish at different
+    times, so the queue is filled by a poller: it reports a video once every
+    part has settled (posted, failed or cancelled) and again when retried
+    parts are posted later.
     """
 
     def __init__(self, database: Database, settings: Settings):
@@ -75,6 +78,7 @@ class TelegramService:
         self.settings = settings
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
+        self.alert_event_id: int | None = None
 
     @property
     def configured(self) -> bool:
@@ -93,6 +97,8 @@ class TelegramService:
         if self.thread and self.thread.is_alive():
             return
         self.stop_event.clear()
+        # Only alert on events from now on; old errors are not re-sent.
+        self.alert_event_id = self._latest_event_id()
         self.thread = threading.Thread(
             target=self._loop, name="telegram", daemon=True)
         self.thread.start()
@@ -157,13 +163,70 @@ class TelegramService:
         while not self.stop_event.is_set():
             try:
                 self.queue_upload_groups()
+                self.queue_alert_events()
                 self.send_due()
             except Exception:
                 LOGGER.exception("Telegram notification loop failed")
             self.stop_event.wait(POLL_SECONDS)
 
+    def _latest_event_id(self) -> int:
+        with self.db.connect() as connection:
+            row = connection.execute(
+                "SELECT COALESCE(MAX(id),0) FROM job_events").fetchone()
+        return int(row[0] or 0)
+
+    def queue_alert_events(self) -> int:
+        """Queue unseen ERROR/WARNING job events as one Telegram message.
+
+        One combined message per poll keeps a burst of warnings from spamming
+        the chat and from hitting the Bot API rate limit.
+        """
+        if not self.configured:
+            return 0
+        if self.alert_event_id is None:
+            self.alert_event_id = self._latest_event_id()
+        with self.db.connect() as connection:
+            rows = connection.execute(
+                """SELECT id,level,message,created_at FROM job_events
+                   WHERE id > ? AND level IN ('ERROR','WARNING')
+                     AND message NOT LIKE 'Gửi tin thử Telegram%'
+                   ORDER BY id LIMIT 20""",
+                (self.alert_event_id,)).fetchall()
+        if not rows:
+            return 0
+        lines: list[str] = []
+        last_id = self.alert_event_id
+        for row in rows:
+            line = (f"[{row['level']}] {format_local_time(row['created_at'])} "
+                    f"{row['message']}")
+            if len(line) > 500:
+                line = line[:500] + "…"
+            body = "\n".join([*lines, line])
+            if len(ALERT_HEADER) + 1 + len(body) > ALERT_MAX_CHARS:
+                if not lines:
+                    lines.append(line)
+                    last_id = int(row["id"])
+                break
+            lines.append(line)
+            last_id = int(row["id"])
+        with self.db.connect() as connection:
+            connection.execute(
+                """INSERT INTO telegram_outbox(
+                     media_item_id,account_id,kind,message,due_at,created_at)
+                   VALUES (NULL,NULL,'alert',?,?,?)""",
+                (ALERT_HEADER + "\n" + "\n".join(lines),
+                 utc_now(), utc_now()))
+        self.alert_event_id = last_id
+        return len(lines)
+
     def queue_upload_groups(self) -> int:
-        """Create the notification pair once a source video is fully posted."""
+        """Report a video once every part has settled.
+
+        The message counts posted/total parts, so a failed part shows up as a
+        smaller first number. When the user retries and posts it, a follow-up
+        "đăng thử lại" message reports the new count; later retries update
+        that same message instead of adding more.
+        """
         if not self.configured:
             return 0
         since = str(self.settings.telegram_enabled_at or "").strip()
@@ -172,40 +235,35 @@ class TelegramService:
         created = 0
         with self.db.connect() as connection:
             candidates = connection.execute(
-                """SELECT DISTINCT u.media_item_id,u.account_id
+                """SELECT u.media_item_id,u.account_id,
+                          MAX(u.posted_at) AS last_posted
                    FROM upload_tasks u
                    WHERE u.status='completed' AND u.is_test=0
                      AND u.account_id IS NOT NULL
                      AND u.posted_at IS NOT NULL AND u.posted_at >= ?
-                     AND NOT EXISTS (
-                       SELECT 1 FROM telegram_outbox o
-                       WHERE o.media_item_id=u.media_item_id
-                         AND o.account_id=u.account_id AND o.kind='posted')""",
-                (since,)
-            ).fetchall()
+                   GROUP BY u.media_item_id,u.account_id
+                   HAVING MAX(u.posted_at) > COALESCE(
+                     (SELECT MAX(o.created_at) FROM telegram_outbox o
+                      WHERE o.media_item_id=u.media_item_id
+                        AND o.account_id=u.account_id
+                        AND o.kind IN ('posted','retry')), '')""",
+                (since,)).fetchall()
             for candidate in candidates:
                 media_id = int(candidate["media_item_id"])
                 account_id = int(candidate["account_id"])
-                if connection.execute(
-                        """SELECT 1 FROM jobs WHERE kind='process'
-                           AND media_item_id=? AND status IN (?,?,?) LIMIT 1""",
-                        (media_id, *ACTIVE_JOB_STATUSES)).fetchone():
-                    continue
-                if connection.execute(
-                        """SELECT 1 FROM upload_tasks WHERE media_item_id=?
-                           AND account_id=? AND status IN (?,?) AND is_test=0
-                           LIMIT 1""",
-                        (media_id, account_id, *ACTIVE_TASK_STATUSES)).fetchone():
+                if not self._uploads_settled(connection, media_id, account_id):
                     continue
                 stats = connection.execute(
-                    """SELECT COUNT(*) AS count,MAX(posted_at) AS posted_at
+                    """SELECT COUNT(*) AS total,
+                              SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END)
+                                AS posted,
+                              MAX(posted_at) AS posted_at
                        FROM upload_tasks
-                       WHERE media_item_id=? AND account_id=?
-                         AND status='completed' AND is_test=0
-                         AND posted_at IS NOT NULL AND posted_at >= ?""",
-                    (media_id, account_id, since)).fetchone()
-                count = int(stats["count"] or 0)
-                if count <= 0:
+                       WHERE media_item_id=? AND account_id=? AND is_test=0""",
+                    (media_id, account_id)).fetchone()
+                posted = int(stats["posted"] or 0)
+                total = int(stats["total"] or 0)
+                if posted <= 0 or total <= 0:
                     continue
                 account = connection.execute(
                     "SELECT name,tiktok_url FROM tiktok_accounts WHERE id=?",
@@ -215,27 +273,76 @@ class TelegramService:
                 name = str(account["name"] or "").strip() or "không rõ kênh"
                 url = str(account["tiktok_url"] or "").strip()
                 posted_at = str(stats["posted_at"] or "")
+                existing = connection.execute(
+                    """SELECT id,kind,created_at FROM telegram_outbox
+                       WHERE media_item_id=? AND account_id=?
+                         AND kind IN ('posted','retry')""",
+                    (media_id, account_id)).fetchall()
+                posted_row = next(
+                    (row for row in existing if row["kind"] == "posted"), None)
+                retry_row = next(
+                    (row for row in existing if row["kind"] == "retry"), None)
                 now = utc_now()
-                remind_at = (
-                    datetime.now(timezone.utc)
-                    + timedelta(minutes=REMIND_MINUTES)).isoformat()
-                cursor = connection.execute(
-                    """INSERT OR IGNORE INTO telegram_outbox(
-                         media_item_id,account_id,kind,message,due_at,created_at)
-                       VALUES (?,?,'posted',?,?,?)""",
-                    (media_id, account_id,
-                     build_message(POSTED_HEADER, name, url, count, posted_at),
-                     now, now))
-                created += cursor.rowcount
-                cursor = connection.execute(
-                    """INSERT OR IGNORE INTO telegram_outbox(
-                         media_item_id,account_id,kind,message,due_at,created_at)
-                       VALUES (?,?,'remind',?,?,?)""",
-                    (media_id, account_id,
-                     build_message(REMIND_HEADER, name, url, count, posted_at),
-                     remind_at, now))
-                created += cursor.rowcount
+                if posted_row is None:
+                    remind_at = (
+                        datetime.now(timezone.utc)
+                        + timedelta(minutes=REMIND_MINUTES)).isoformat()
+                    cursor = connection.execute(
+                        """INSERT OR IGNORE INTO telegram_outbox(
+                             media_item_id,account_id,kind,message,due_at,created_at)
+                           VALUES (?,?,'posted',?,?,?)""",
+                        (media_id, account_id,
+                         build_message(POSTED_HEADER, name, url, posted, total,
+                                       posted_at),
+                         now, now))
+                    created += cursor.rowcount
+                    cursor = connection.execute(
+                        """INSERT OR IGNORE INTO telegram_outbox(
+                             media_item_id,account_id,kind,message,due_at,created_at)
+                           VALUES (?,?,'remind',?,?,?)""",
+                        (media_id, account_id,
+                         build_message(REMIND_HEADER, name, url, posted, total,
+                                       posted_at),
+                         remind_at, now))
+                    created += cursor.rowcount
+                elif retry_row is None:
+                    cursor = connection.execute(
+                        """INSERT OR IGNORE INTO telegram_outbox(
+                             media_item_id,account_id,kind,message,due_at,created_at)
+                           VALUES (?,?,'retry',?,?,?)""",
+                        (media_id, account_id,
+                         build_message(RETRY_HEADER, name, url, posted, total,
+                                       posted_at),
+                         now, now))
+                    created += cursor.rowcount
+                elif (str(candidate["last_posted"])
+                      > str(retry_row["created_at"])):
+                    cursor = connection.execute(
+                        """UPDATE telegram_outbox
+                           SET message=?,due_at=?,sent_at=NULL,attempts=0,
+                               error_message=NULL,created_at=?
+                           WHERE id=?""",
+                        (build_message(RETRY_HEADER, name, url, posted, total,
+                                       posted_at),
+                         now, now, retry_row["id"]))
+                    created += cursor.rowcount
         return created
+
+    @staticmethod
+    def _uploads_settled(connection, media_id: int, account_id: int) -> bool:
+        """True when no part of the video can still be rendered or uploaded."""
+        if connection.execute(
+                """SELECT 1 FROM jobs WHERE kind='process' AND media_item_id=?
+                   AND status IN ('queued','leased','retry_wait') LIMIT 1""",
+                (media_id,)).fetchone():
+            return False
+        return connection.execute(
+            """SELECT 1 FROM jobs j
+               JOIN upload_tasks u ON j.idempotency_key='upload:'||u.id
+               WHERE j.kind='upload' AND u.is_test=0
+                 AND u.media_item_id=? AND u.account_id=?
+                 AND j.status IN ('queued','leased','retry_wait') LIMIT 1""",
+            (media_id, account_id)).fetchone() is None
 
     def send_due(self) -> int:
         """Send every message whose due time has passed; retry failures later."""

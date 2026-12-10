@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
-from ...services import UploadHandler, YouTubeService, load_gpm_profiles_cache, local_today
+from ...services import BLUR_BACKGROUND, UploadHandler, YouTubeService, load_gpm_profiles_cache, local_today
 from ..components import EmptyState, StatusBadge, show_toast
 from ..dialogs import AccountDialog, TestUploadDialog
 from ..services.repository import UIRepository
@@ -198,6 +198,7 @@ class AccountsPage(QWidget):
             f"{trim_note}"
             f"Tốc độ {float(account.get('speed') or 1.0):g}x  ·  "
             f"Zoom {account.get('zoom_width_percent', 100)}×{account.get('zoom_height_percent', 100)}%  ·  "
+            f"Nền: {'mờ' if (account.get('background_path') or '').strip() == BLUR_BACKGROUND else 'đen'}  ·  "
             f"Caption {caption_label}  ·  "
             f"Output: {account.get('output_dir') or 'thư mục chung'}"
         )
@@ -253,7 +254,7 @@ class AccountsPage(QWidget):
             "zoom_height_percent": int(settings.video_zoom_percent or 100),
             "split_enabled": bool(settings.split_enabled),
             "overlay_enabled": bool(settings.overlay_text_enabled),
-            "publish_enabled": bool(settings.tiktok_publish_enabled),
+            "publish_enabled": True,
             "output_dir": settings.output_dir,
         }
 
