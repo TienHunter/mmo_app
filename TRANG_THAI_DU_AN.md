@@ -361,9 +361,11 @@ chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
   hoặc **Nền mờ** (`background_path='blur'`: `split` video, nhánh nền scale
   phủ kín khung + `gblur` rồi overlay video gốc ở giữa). Nền mờ chạy CPU;
   riêng encoder `cuda*` dùng pipeline hybrid: NVDEC, `scale_cuda` nhánh nền
-  xuống 1/6 canvas (180×320 với 9:16), `hwdownload` rồi crop + `gblur` trên
-  khung nhỏ, scale CPU lên canvas, `hwupload_cuda`, `overlay_cuda` video
-  gốc/caption, encode NVENC. Mỗi nhánh chỉ một `scale_cuda`; lỗi CUDA vẫn
+  xuống 1/8 canvas (134×240 với 9:16), `hwdownload` rồi crop + `gblur` trên
+  khung nhỏ, `hwupload_cuda` rồi `scale_cuda` phóng lên canvas. Surface 1088
+  của bước phóng được reset về 1080 bằng `hwdownload`/`hwupload_cuda` trước
+  `overlay_cuda` video gốc/caption, encode NVENC. Hai `scale_cuda` trong nhánh
+  nền tách nhau bằng chu kỳ `hwdownload`/`hwupload_cuda`; lỗi CUDA vẫn
   fallback CPU. Mặc định CPU `libx264 -crf 18 -pix_fmt yuv420p`.
 - Bộ mã hóa chọn ở **Cài đặt → Hệ thống**: `auto` (dò CUDA/QSV/AMF rồi
   fallback CPU), `cuda` (CUDA CQ23), `cuda_cq27`, `cuda_cq27_max`

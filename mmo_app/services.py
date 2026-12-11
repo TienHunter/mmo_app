@@ -2260,17 +2260,19 @@ class ProcessHandler:
             chain += f",pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
         return chain + ",setsar=1,hwupload_cuda"
 
-    # Blur at 1/6 of the canvas keeps a single scale_cuda per branch; chaining
-    # two scale_cuda gives green frames on the current ffmpeg build.
-    CUDA_BLUR_DIVISOR = 6
+    # Blur at 1/8 of the canvas keeps the uploaded frame tiny. scale_cuda
+    # upscale allocates a 1088-wide surface for a 1080 canvas, so the extra
+    # hwdownload/hwupload resets the frame to the logical 1080 width; without
+    # it overlay_cuda keeps the aligned surface and encodes 8 green columns.
+    CUDA_BLUR_DIVISOR = 8
 
     @classmethod
     def cuda_blur_video_filter(cls, options: ProcessingOptions, caption: bool = False,
                                caption_x: int = 0, caption_y: int = 0) -> str:
         """Blurred background on CUDA with the small gblur on the CPU.
 
-        The background is scaled down on the GPU, downloaded as a tiny frame,
-        blurred and upscaled on the CPU, then uploaded again for overlay_cuda.
+        The background is scaled down on the GPU, downloaded as a tiny frame
+        for gblur, uploaded again, then upscaled on the GPU for overlay_cuda.
         """
         width, height = cls.ASPECT_SIZES[options.aspect_ratio]
         zoom_width, zoom_height = options.zoom_pair()
@@ -2285,8 +2287,9 @@ class ProcessHandler:
             f"[0:v]{speed_prefix}split=2[bg0][fg0];"
             f"[bg0]scale_cuda={small_width}:{small_height}:force_original_aspect_ratio=increase,"
             f"hwdownload,format=nv12,crop={small_width}:{small_height},"
-            f"gblur=sigma={sigma:.2f},"
-            f"scale={width}:{height}:flags=bilinear,setsar=1,format=nv12,hwupload_cuda[bg];"
+            f"gblur=sigma={sigma:.2f},setsar=1,format=nv12,hwupload_cuda,"
+            f"scale_cuda={width}:{height}:interp_algo=bilinear,"
+            f"hwdownload,format=nv12,hwupload_cuda[bg];"
             f"[fg0]{cls.cuda_video_filter(options.aspect_ratio, zoom_width, zoom_height, pad=False)}[fg];"
             f"[bg][fg]overlay_cuda=(W-w)/2:(H-h)/2"
         )

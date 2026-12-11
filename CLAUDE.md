@@ -34,9 +34,12 @@ Trước khi sửa code, đọc `TRANG_THAI_DU_AN.md`. Spec chi tiết nằm ở
   `ai_system_prompt` là fallback chung. Tài khoản chỉ chọn nguồn caption
   (`Theo Cài đặt chung` / `fixed` / `ai`) và hashtag. Caption AI sinh một lần
   khi bắt đầu process, trước khi render.
-- Encoder CUDA: không chain hai `scale_cuda` (build ffmpeg hiện tại cho frame
-  xanh). Zoom >100 hoặc zoom rộng/cao lệch phải `hwdownload` → crop/pad CPU →
-  `hwupload_cuda`. GPU lỗi thì fallback `libx264`.
+- Encoder CUDA: `scale_cuda` phóng lên canvas 1080 tạo surface 1088, phải
+  `hwdownload` → `hwupload_cuda` sau bước phóng để về đúng 1080; nếu không
+  `overlay_cuda`/NVENC ghi thêm 8 cột xanh. Không nối trực tiếp hai
+  `scale_cuda` (frame xanh); nếu cần hai lần thì tách bằng chu kỳ
+  `hwdownload`/`hwupload_cuda`. Zoom >100 hoặc zoom rộng/cao lệch phải
+  `hwdownload` → crop/pad CPU → `hwupload_cuda`. GPU lỗi thì fallback `libx264`.
 - yt-dlp 2026 cần JS runtime (`deno`/`node`/`bun`) cho challenge `n`. Cookie
   YouTube chỉ dùng khi file Netscape có đủ cookie đăng nhập; file cookie thiếu
   hoặc rỗng làm YouTube chỉ trả storyboard.

@@ -3455,14 +3455,16 @@ INSERT INTO tiktok_accounts(id,name,publish_enabled) VALUES (1,'A',0),(2,'B',NUL
         text = " ".join(calls[0])
         self.assertIn("-hwaccel cuda", text)
         self.assertIn(
-            "scale_cuda=180:320:force_original_aspect_ratio=increase", text)
-        self.assertIn("hwdownload,format=nv12,crop=180:320", text)
-        self.assertIn("gblur=sigma=5.33", text)
-        self.assertIn("scale=1080:1920:flags=bilinear", text)
+            "scale_cuda=134:240:force_original_aspect_ratio=increase", text)
+        self.assertIn("hwdownload,format=nv12,crop=134:240", text)
+        self.assertIn("gblur=sigma=3.97", text)
+        self.assertIn(
+            "scale_cuda=1080:1920:interp_algo=bilinear,hwdownload,format=nv12,hwupload_cuda",
+            text)
         self.assertIn("format=nv12,hwupload_cuda", text)
         self.assertIn("overlay_cuda=(W-w)/2:(H-h)/2", text)
         self.assertIn("h264_nvenc", text)
-        self.assertEqual(2, text.count("scale_cuda="))
+        self.assertEqual(3, text.count("scale_cuda="))
         self.assertNotIn("pad_cuda", text)
         self.assertNotIn("pad=", text)
 
