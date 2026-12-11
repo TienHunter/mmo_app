@@ -3979,6 +3979,20 @@ class UploadHandler:
                         editor, typed_text):
                     selected = UploadHandler._select_hashtag_suggestion(
                         page, tag)
+                    if not selected:
+                        # insert_text lands the whole tag in one event and
+                        # often leaves TikTok's suggestion popup closed. One
+                        # extra keystroke re-opens it; a matching suggestion
+                        # then replaces the tag (and the extra 's').
+                        UploadHandler._focus_caption_end(editor)
+                        page.keyboard.insert_text("s")
+                        typed_text += "s"
+                        if (UploadHandler._wait_tiktok_caption_prefix(
+                                editor, typed_text)
+                                and UploadHandler._select_hashtag_suggestion(
+                                    page, tag)):
+                            selected = True
+                            typed_text = typed_text[:-1]
                     if selected:
                         selected_tags += 1
                         if not UploadHandler._wait_tiktok_caption_prefix(

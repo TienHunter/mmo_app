@@ -5115,6 +5115,89 @@ INSERT INTO tiktok_accounts(id,name,publish_enabled) VALUES (1,'A',0),(2,'B',NUL
         self.assertEqual(["#tik 450K", "#viral 9.1M"], clicks)
         self.assertIn("TikTok: đã nhập caption và hashtag (2/2 hashtag)", logs)
 
+    def test_tiktok_hashtag_retry_letter_opens_suggestion_popup(self):
+        original_click = UploadHandler._human_click
+        original_select = UploadHandler._select_hashtag_suggestion
+
+        class FakeKeyboard:
+            def __init__(self, editor):
+                self.editor = editor
+                self.inserted = []
+
+            def insert_text(self, text):
+                self.inserted.append(text)
+                self.editor.text += text
+
+        class FakeEditor:
+            def __init__(self):
+                self.text = ""
+
+            def press(self, key):
+                if key == "Backspace":
+                    self.text = ""
+
+            def inner_text(self, timeout=None):
+                return self.text
+
+        class Option:
+            def __init__(self, text):
+                self.text = text
+
+            def inner_text(self, timeout=None):
+                return self.text
+
+        class Options:
+            def __init__(self, items):
+                self.items = items
+
+            def count(self):
+                return len(self.items)
+
+            def nth(self, index):
+                return self.items[index]
+
+        class FakePage:
+            def __init__(self, editor):
+                self.editor = editor
+                self.keyboard = FakeKeyboard(editor)
+
+            def locator(self, selector):
+                # TikTok only offers the exact tag after the retry letter;
+                # the first lookup has a longer variant only.
+                if self.editor.text.endswith("s"):
+                    return Options([Option("#DéveloppementPersonnel 1.2M")])
+                return Options([Option("#DéveloppementPersonnels 5K")])
+
+            def wait_for_timeout(self, milliseconds):
+                pass
+
+        clicks = []
+
+        def fake_click(page, locator, timeout=10_000):
+            clicks.append(locator.text)
+            page.editor.text = page.editor.text[:-1]
+
+        try:
+            UploadHandler._human_click = staticmethod(fake_click)
+            UploadHandler._select_hashtag_suggestion = staticmethod(
+                lambda page, tag, timeout=5_000: original_select(
+                    page, tag, timeout=10))
+            editor = FakeEditor()
+            page = FakePage(editor)
+            logs = []
+            UploadHandler._fill_tiktok_caption(
+                page, editor, "#DéveloppementPersonnel", log=logs.append)
+        finally:
+            UploadHandler._human_click = original_click
+            UploadHandler._select_hashtag_suggestion = original_select
+        self.assertEqual(
+            ["#DéveloppementPersonnel", "s"], page.keyboard.inserted)
+        self.assertEqual(["#DéveloppementPersonnel 1.2M"], clicks)
+        self.assertEqual("#DéveloppementPersonnel", editor.text)
+        self.assertIn("TikTok: đã nhập caption và hashtag (1/1 hashtag)", logs)
+        self.assertFalse(any(
+            "không khớp nội dung cần đăng" in item for item in logs))
+
     def test_tiktok_content_page_waits_for_load_event(self):
         class FakePage:
             url = "https://www.tiktok.com/tiktokstudio/content"

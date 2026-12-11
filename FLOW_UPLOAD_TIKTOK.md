@@ -120,10 +120,13 @@ vẫn được claim và đăng bình thường. Muốn đăng lại video đã 
 - Mỗi hashtag nhập nguyên cụm, chờ chữ commit, rồi click option có text khớp
   đúng hashtag (casefold); không lấy option đầu tiên/option khác. Sau đó chờ
   Draft.js commit và bấm `Escape` đóng popup.
-- Không Backspace/retype hashtag khi không thấy gợi ý: thao tác đó chạy đua
+- Không thấy option khớp: gõ thêm một ký tự `s` vào cuối hashtag để TikTok
+  xổ lại popup rồi tìm option khớp đúng hashtag lần nữa (chèn cả cụm bằng
+  một `insert_text` thường không mở popup). Click được thì suggestion thay
+  lại text, giữ nguyên hashtag gốc; vẫn không khớp thì để nguyên text (kèm
+  `s`) và log WARNING. Không Backspace/retype hashtag: thao tác đó chạy đua
   với state Draft.js và làm rơi chữ (lỗi từng gặp: mất cả đoạn caption hoặc
-  chỉ còn hashtag cuối). Không thấy option khớp thì giữ text đã nhập và log
-  WARNING.
+  chỉ còn hashtag cuối).
 - Sau khi nhập, đọc lại `inner_text`, so khớp với caption dự định; lệch thì
   đọc lại trong 3 giây (`TIKTOK_CAPTION_VERIFY_SECONDS`); vẫn lệch thì log
   WARNING "caption sau khi nhập không khớp nội dung cần đăng; cần ..., hiện

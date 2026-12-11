@@ -10,7 +10,8 @@ Cập nhật: 2026-11-28
   `div.TUXModal[role="dialog"]` / `button.TUXButton--primary`.
 - Chẩn đoán lỗi ưu tiên selector cấu trúc (`data-e2e`, captcha iframe, URL);
   text chỉ còn là fallback.
-- Hashtag: chờ Draft.js commit chữ rồi mới click popup; không Backspace/retype.
+- Hashtag: chờ Draft.js commit chữ rồi mới click popup; không có option khớp
+  thì gõ thêm `s` để popup xổ lại rồi tìm lại; không Backspace/retype.
 - Xác nhận đăng không còn chỉ dựa vào URL.
 
 ## Còn lại

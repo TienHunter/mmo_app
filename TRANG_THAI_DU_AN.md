@@ -163,8 +163,11 @@ WebSub push hoặc thông báo YouTube trên Windows phát hiện video (cái n�
     đoạn, app đọc lại `inner_text` và chờ Draft.js commit xong mới nhập đoạn
     kế tiếp. Với hashtag, chỉ click option có text **khớp đúng hashtag** (so
     casefold) sau khi chữ đã commit; không click option đầu tiên/option khác.
-    Không Backspace/retype hashtag: thao tác đó tranh chấp state Draft.js và
-    làm mất chữ. Sau mỗi hashtag bấm `Escape` đóng popup.
+    Không thấy option khớp thì gõ thêm một ký tự `s` vào cuối hashtag để
+    TikTok xổ lại popup rồi tìm option khớp lần nữa; click được thì suggestion
+    thay lại đúng hashtag gốc, không thì để nguyên text (kèm `s`) và log
+    WARNING. Không Backspace/retype hashtag: thao tác đó tranh chấp state
+    Draft.js và làm mất chữ. Sau mỗi hashtag bấm `Escape` đóng popup.
   - Editor re-render theo tiến độ upload và có thể làm rơi chữ vừa nhập.
     Không nhập lại: cuối bước nhập app so `inner_text` với caption dự định;
     lệch thì ghi WARNING (cần ..., hiện tại ...) rồi vẫn bấm Post: video đã
