@@ -376,6 +376,9 @@ class UIRepository:
         trim_end_seconds: int = 0,
         caption_hashtags_only: bool = False,
         tiktok_url: str = "",
+        delete_source_after_cut: bool = True,
+        delete_rendered_after_upload: bool = False,
+        download_quality: str = "",
     ) -> int:
         with self.database.connect() as connection:
             cursor = connection.execute(
@@ -388,8 +391,10 @@ class UIRepository:
                      split_enabled,overlay_enabled,background_path,publish_enabled,
                      one_source_per_day,
                      ai_api_url,ai_api_key,ai_model,ai_system_prompt,
-                     trim_start_seconds,trim_end_seconds,tiktok_url)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     trim_start_seconds,trim_end_seconds,tiktok_url,
+                     delete_source_after_cut,delete_rendered_after_upload,
+                     download_quality)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (name, mode, endpoint, gpm_profile_id, region, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
                  caption_mode, caption_text, 1 if caption_hashtags_only else 0,
@@ -400,7 +405,10 @@ class UIRepository:
                  1 if one_source_per_day else 0,
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt,
                  max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
-                 str(tiktok_url or "").strip()),
+                 str(tiktok_url or "").strip(),
+                 1 if delete_source_after_cut else 0,
+                 1 if delete_rendered_after_upload else 0,
+                 str(download_quality or "").strip()),
             )
             return int(cursor.lastrowid)
 
@@ -442,6 +450,9 @@ class UIRepository:
         trim_end_seconds: int = 0,
         caption_hashtags_only: bool = False,
         tiktok_url: str = "",
+        delete_source_after_cut: bool = True,
+        delete_rendered_after_upload: bool = False,
+        download_quality: str = "",
     ) -> None:
         with self.database.connect() as connection:
             connection.execute(
@@ -454,7 +465,9 @@ class UIRepository:
                        split_enabled=?,overlay_enabled=?,background_path=?,publish_enabled=?,
                        one_source_per_day=?,
                        ai_api_url=?,ai_api_key=?,ai_model=?,ai_system_prompt=?,region=?,
-                       trim_start_seconds=?,trim_end_seconds=?,tiktok_url=?
+                       trim_start_seconds=?,trim_end_seconds=?,tiktok_url=?,
+                       delete_source_after_cut=?,delete_rendered_after_upload=?,
+                       download_quality=?
                    WHERE id=?""",
                 (name, mode, endpoint, gpm_profile_id, hashtags, daily_limit,
                  speed, zoom_width_percent, zoom_height_percent,
@@ -467,6 +480,9 @@ class UIRepository:
                  ai_api_url, ai_api_key, ai_model, ai_system_prompt, region,
                  max(0, int(trim_start_seconds)), max(0, int(trim_end_seconds)),
                  str(tiktok_url or "").strip(),
+                 1 if delete_source_after_cut else 0,
+                 1 if delete_rendered_after_upload else 0,
+                 str(download_quality or "").strip(),
                  account_id),
             )
 

@@ -26,7 +26,13 @@ from PySide6.QtWidgets import (
 from ...application import Application
 from ...database import utc_now
 from ...regions import COUNTRIES, region_display
-from ...services import GpmLoginClient, save_gpm_profiles_cache
+from ...services import (
+    DOWNLOAD_QUALITY_CHOICES,
+    GpmLoginClient,
+    delete_artifact_files,
+    pipeline_has_active_jobs,
+    save_gpm_profiles_cache,
+)
 from ...settings import DEFAULT_GPM_API_URL
 from ..components import show_toast
 
@@ -92,6 +98,7 @@ class SettingsPage(QWidget):
         layout.addWidget(self._build_telegram())
         layout.addWidget(self._build_gpm())
         layout.addWidget(self._build_system())
+        layout.addWidget(self._build_cleanup())
         layout.addStretch()
 
     def _section(self, title: str) -> tuple[QFrame, QFormLayout]:
@@ -223,10 +230,8 @@ class SettingsPage(QWidget):
         cookie_hint.setObjectName("muted")
         form.addRow("", cookie_hint)
         self.download_quality = QComboBox()
-        self.download_quality.addItem("Tốt nhất (mọi độ phân giải, file lớn nhất)", "best")
-        self.download_quality.addItem("1080p AV1 (nhỏ nhất)", "av1_1080")
-        self.download_quality.addItem("1080p H.264 (tương thích nhất)", "h264_1080")
-        self.download_quality.addItem("720p AV1 (nhẹ nhất)", "av1_720")
+        for label, value in DOWNLOAD_QUALITY_CHOICES:
+            self.download_quality.addItem(label, value)
         form.addRow("Chất lượng tải video", self.download_quality)
         quality_hint = QLabel(
             "Video luôn được xử lý về 1080×1920. AV1 cho file nhỏ nhất, H.264 "
@@ -607,6 +612,50 @@ class SettingsPage(QWidget):
         hint.setObjectName("muted")
         form.addRow("", hint)
         return card
+
+    def _build_cleanup(self) -> QFrame:
+        card, form = self._section("Dọn dẹp file")
+        hint = QLabel(
+            "Chỉ dùng khi không có job đang chạy hoặc chờ. Hai nút chỉ xóa "
+            "file trên đĩa, không xóa lịch sử trong DB.")
+        hint.setWordWrap(True)
+        hint.setObjectName("muted")
+        form.addRow("", hint)
+        row = QWidget()
+        row_layout = QHBoxLayout(row)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        download = QPushButton("Xóa tất cả video gốc đã tải")
+        download.setObjectName("dangerButton")
+        download.clicked.connect(
+            lambda _=False: self._cleanup_files("download"))
+        rendered = QPushButton("Xóa tất cả video đã cắt")
+        rendered.setObjectName("dangerButton")
+        rendered.clicked.connect(
+            lambda _=False: self._cleanup_files("rendered"))
+        row_layout.addWidget(download)
+        row_layout.addWidget(rendered)
+        row_layout.addStretch()
+        form.addRow("", row)
+        return card
+
+    def _cleanup_files(self, kind: str) -> None:
+        label = "video gốc đã tải" if kind == "download" else "video đã cắt"
+        if (self.application.pipeline.is_alive
+                and pipeline_has_active_jobs(self.application.database)):
+            show_toast(
+                self,
+                "Còn job đang chạy hoặc chờ. Chờ pipeline rảnh rồi dọn.",
+                "warning", 6000)
+            return
+        answer = QMessageBox.question(
+            self, "Dọn dẹp file",
+            f"Xóa tất cả {label} trên đĩa?\n\n"
+            "Thao tác này không thể hoàn tác.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        deleted = delete_artifact_files(self.application.database, kind)
+        show_toast(self, f"Đã xóa {deleted} file {label}.", "success", 6000)
 
     @staticmethod
     def _fill_update_modes(combo: QComboBox) -> None:

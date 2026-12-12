@@ -303,6 +303,9 @@ class AccountsPage(QWidget):
             values["trim_end_seconds"],
             values["caption_hashtags_only"],
             values["tiktok_url"],
+            values["delete_source_after_cut"],
+            values["delete_rendered_after_upload"],
+            values["download_quality"],
         )
 
     def _clone_account(self, account: dict) -> None:
@@ -361,6 +364,9 @@ class AccountsPage(QWidget):
             values["trim_end_seconds"],
             values["caption_hashtags_only"],
             values["tiktok_url"],
+            values["delete_source_after_cut"],
+            values["delete_rendered_after_upload"],
+            values["download_quality"],
         )
         self.refresh()
         show_toast(self, f"Đã cập nhật tài khoản {values['name']}.", "success")

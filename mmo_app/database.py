@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 20
 
 
 class Database:
@@ -112,6 +112,9 @@ class Database:
                 "ai_system_prompt": "TEXT NOT NULL DEFAULT ''",
                 "trim_start_seconds": "INTEGER NOT NULL DEFAULT 0",
                 "trim_end_seconds": "INTEGER NOT NULL DEFAULT 0",
+                "delete_source_after_cut": "INTEGER NOT NULL DEFAULT 1",
+                "delete_rendered_after_upload": "INTEGER NOT NULL DEFAULT 0",
+                "download_quality": "TEXT NOT NULL DEFAULT ''",
             }
             for name, declaration in account_additions.items():
                 if name not in account_columns:
@@ -121,6 +124,15 @@ class Database:
                 # 18: trial phase over; every existing account may let the app
                 # press Đăng. A later explicit off is kept (gate runs once).
                 connection.execute("UPDATE tiktok_accounts SET publish_enabled=1")
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version) VALUES (18)")
+            if not connection.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version=19").fetchone():
+                # 19: deleting cut videos after posting is opt-in, default off.
+                connection.execute(
+                    "UPDATE tiktok_accounts SET delete_rendered_after_upload=0")
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version) VALUES (19)")
             source_columns = {row["name"] for row in connection.execute("PRAGMA table_info(channel_route_sources)")}
             had_source_active = "active" in source_columns
             source_additions = {

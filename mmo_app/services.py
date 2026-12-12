@@ -55,7 +55,17 @@ DOWNLOAD_FORMATS = {
     "av1_1080": "bv*[height<=1080][vcodec^=av01]+ba[acodec^=mp4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
     "h264_1080": "bv*[height<=1080][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
     "av1_720": "bv*[height<=720][vcodec^=av01]+ba[acodec^=mp4a]/bv*[height<=720]+ba/b[height<=720]/b",
+    "h264_720": "bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=720]+ba/b[height<=720]/b",
 }
+
+# Shared by Settings and the per-account override labels.
+DOWNLOAD_QUALITY_CHOICES = (
+    ("Tốt nhất (mọi độ phân giải, file lớn nhất)", "best"),
+    ("1080p AV1 (nhỏ nhất)", "av1_1080"),
+    ("1080p H.264 (tương thích nhất)", "h264_1080"),
+    ("720p AV1 (nhẹ nhất)", "av1_720"),
+    ("720p H.264 (nhẹ, tương thích nhất)", "h264_720"),
+)
 
 ROUTE_ACCOUNTS_SQL = """
 SELECT a.*, s.background_path AS route_background_path,
@@ -795,6 +805,41 @@ class YouTubeService:
             f"{DownloadHandler._video_type_filter_label(target)}")
 
 
+def pipeline_has_active_jobs(database: Database) -> bool:
+    """True while a pipeline job runs/waits or an upload is unfinished."""
+    with database.connect() as connection:
+        if connection.execute(
+                """SELECT 1 FROM jobs WHERE status IN
+                   ('queued','leased','retry_wait') LIMIT 1""").fetchone():
+            return True
+        return connection.execute(
+            """SELECT 1 FROM upload_tasks
+               WHERE status IN ('pending','posting') LIMIT 1""").fetchone() is not None
+
+
+def delete_artifact_files(database: Database, kind: str) -> int:
+    """Delete the files of one artifact kind; returns how many existed."""
+    with database.connect() as connection:
+        paths = connection.execute(
+            "SELECT DISTINCT path FROM artifacts WHERE kind=?", (kind,)
+        ).fetchall()
+    deleted = 0
+    for row in paths:
+        path = Path(row["path"])
+        if not path.is_file():
+            continue
+        try:
+            path.unlink()
+        except OSError as exc:
+            database.event(
+                None, "WARNING", f"Không xóa được file {path}: {exc}")
+            continue
+        deleted += 1
+    database.event(
+        None, "INFO", f"Dọn thủ công: đã xóa {deleted} file {kind}")
+    return deleted
+
+
 class DownloadHandler:
     def __init__(self, database: Database, settings: Settings):
         self.db, self.settings = database, settings
@@ -803,6 +848,21 @@ class DownloadHandler:
     def download_format(value: str) -> str:
         return DOWNLOAD_FORMATS.get(
             str(value or "best").strip().lower(), DOWNLOAD_FORMATS["best"])
+
+    def _download_quality(self, media, job_payload: dict) -> str:
+        """Account override wins; empty account value follows Settings."""
+        account_id = (
+            job_payload.get("test_account_id") or media["upload_account_id"])
+        if account_id:
+            with self.db.connect() as connection:
+                row = connection.execute(
+                    "SELECT download_quality FROM tiktok_accounts WHERE id=?",
+                    (int(account_id),)).fetchone()
+            quality = (
+                str(row["download_quality"] or "").strip().lower() if row else "")
+            if quality in DOWNLOAD_FORMATS:
+                return quality
+        return str(self.settings.download_quality or "best")
 
     @staticmethod
     def js_runtime_options() -> dict[str, dict]:
@@ -836,9 +896,10 @@ class DownloadHandler:
         target = Path(self.settings.download_dir) / \
             (media["channel_id"] or "unknown")
         target.mkdir(parents=True, exist_ok=True)
+        quality = self._download_quality(media, job_payload)
         options = {
             "outtmpl": str(target / "%(title).180B [%(id)s].%(ext)s"),
-            "format": self.download_format(self.settings.download_quality),
+            "format": self.download_format(quality),
             "merge_output_format": "mp4",
             "noplaylist": True,
             "quiet": True,
@@ -864,7 +925,8 @@ class DownloadHandler:
         if binary:
             self._run_binary_download(
                 binary, media, job, job_payload, target, orientation_filter,
-                video_filters, cookies_path, js_runtimes, ffmpeg_binary)
+                video_filters, cookies_path, js_runtimes, ffmpeg_binary,
+                quality)
             return
         try:
             import yt_dlp
@@ -905,7 +967,8 @@ class DownloadHandler:
     def _run_binary_download(self, binary: str, media, job, job_payload,
                              target: Path, orientation_filter: str,
                              video_filters: list[str], cookies_path: str,
-                             js_runtimes: dict, ffmpeg_binary: str) -> None:
+                             js_runtimes: dict, ffmpeg_binary: str,
+                             quality: str) -> None:
         base = [binary, "--ignore-config", "--no-warnings",
                 "--no-progress", "--no-playlist", "--encoding", "utf-8"]
         if cookies_path:
@@ -952,7 +1015,7 @@ class DownloadHandler:
                     return
         template = str(target / "%(title).180B [%(id)s].%(ext)s")
         result = self._run_ytdlp_binary(
-            [*base, "-f", self.download_format(self.settings.download_quality),
+            [*base, "-f", self.download_format(quality),
              "--merge-output-format", "mp4", "-o", template,
              "--print", "after_move:filepath", media["source_url"]],
         )
@@ -1377,6 +1440,7 @@ class ProcessingOptions:
     overlay_enabled: bool | None = None
     trim_start_seconds: int = 0
     trim_end_seconds: int = 0
+    delete_source_after_cut: bool = False
 
     def zoom_pair(self) -> tuple[int, int]:
         width = self.zoom_width_percent if self.zoom_width_percent is not None else self.zoom_percent
@@ -1608,6 +1672,31 @@ class ProcessHandler:
                 title_based=prepared_title_based,
                 artifact_id=int(artifact["id"]), total_parts=total_parts)
 
+        if options.delete_source_after_cut:
+            self._delete_source_after_cut(job, media["id"], source)
+
+    def _delete_source_after_cut(self, job, media_id: int, source: Path) -> None:
+        """Remove the downloaded file once every part is rendered."""
+        with self.db.connect() as connection:
+            pending = connection.execute(
+                """SELECT 1 FROM jobs WHERE media_item_id=? AND kind='process'
+                   AND id<>? AND status IN ('queued','leased','retry_wait')
+                   LIMIT 1""",
+                (int(media_id), job["id"]),
+            ).fetchone()
+        if pending:
+            # Another process job still needs the file; it deletes it when done.
+            return
+        try:
+            source.unlink(missing_ok=True)
+        except OSError as exc:
+            self.db.event(
+                job["id"], "WARNING",
+                f"Không xóa được video gốc {source}: {exc}")
+            return
+        self.db.event(
+            job["id"], "INFO", f"Đã xóa video gốc sau khi cắt: {source}")
+
     def _processing_options(self, channel_id: str | None,
                             account_id: int | None = None,
                             media_id: int | None = None) -> ProcessingOptions:
@@ -1682,6 +1771,7 @@ class ProcessHandler:
                 overlay_enabled=overlay_enabled,
                 trim_start_seconds=trim_start,
                 trim_end_seconds=trim_end,
+                delete_source_after_cut=bool(row["delete_source_after_cut"]),
             )
         return ProcessingOptions(
             segment_seconds=max(5, int(self.settings.segment_seconds or 60)),
@@ -3003,6 +3093,7 @@ class UploadHandler:
             job_id, "INFO",
             f"GPM: đã đóng profile {profile_id} vì "
             + (reason or "không còn video chờ đăng"))
+        cls.delete_posted_rendered(database, int(account_id), job_id)
 
     @classmethod
     def close_all_profiles(cls, database: Database, settings: Settings) -> None:
@@ -3275,6 +3366,51 @@ class UploadHandler:
             if lock:
                 lock.release()
 
+    @classmethod
+    def delete_posted_rendered(cls, database: Database, account_id: int,
+                               job_id: int | None = None) -> None:
+        """Delete cut files of posted parts once the account profile is closed."""
+        with database.connect() as connection:
+            account = connection.execute(
+                """SELECT gpm_profile_id,delete_rendered_after_upload
+                   FROM tiktok_accounts WHERE id=?""",
+                (int(account_id),),
+            ).fetchone()
+        if not account or not bool(account["delete_rendered_after_upload"]):
+            return
+        profile_id = str(account["gpm_profile_id"] or "").strip()
+        with cls._open_profiles_guard:
+            if profile_id and profile_id in cls._open_profile_ids:
+                # Wait for profile close; it runs this cleanup then.
+                return
+        with database.connect() as connection:
+            paths = connection.execute(
+                """SELECT DISTINCT a.path FROM upload_tasks u
+                   JOIN artifacts a ON a.id=u.artifact_id
+                   WHERE u.account_id=? AND u.status='completed'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM upload_tasks u2
+                       JOIN artifacts a2 ON a2.id=u2.artifact_id
+                       WHERE a2.path=a.path
+                         AND u2.status IN ('pending','posting','test_ready'))
+                   ORDER BY a.path""",
+                (int(account_id),),
+            ).fetchall()
+        for row in paths:
+            path = Path(row["path"])
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+            except OSError as exc:
+                database.event(
+                    job_id, "WARNING",
+                    f"Không xóa được video đã cắt {path}: {exc}")
+                continue
+            database.event(
+                job_id, "INFO",
+                f"Đã xóa video đã cắt sau khi đăng: {path.name}")
+
     def _finish_posting_task(self, task, job_id: int | None = None) -> None:
         """A previous run clicked Post: count it as posted, never upload again."""
         today = local_today()
@@ -3298,6 +3434,8 @@ class UploadHandler:
             job_id, "WARNING",
             "Video đã bấm Post ở lần chạy trước; coi như đăng thành công và "
             "không upload lại")
+        self.delete_posted_rendered(
+            self.db, int(task["account_id"]), job_id)
 
     def finish_posting_tasks(self) -> int:
         """Apply "Post was clicked = posted" to tasks left over from a crash."""
@@ -3377,6 +3515,8 @@ class UploadHandler:
         self._stop_profile_if_idle(
             self.db, self.settings, str(task["gpm_profile_id"] or ""),
             int(task["account_id"]), job_id)
+        self.delete_posted_rendered(
+            self.db, int(task["account_id"]), job_id)
 
     def _start_gpm_profile(self, profile_id: str, account_id: int, job_id: int | None = None) -> str:
         if not profile_id:

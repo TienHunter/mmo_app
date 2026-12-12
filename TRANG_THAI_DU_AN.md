@@ -224,10 +224,14 @@ failed/manual_action/cancelled`. `PipelineOrchestrator` claim job theo loại.
 
 ## 4. Schema / migration
 
-`SCHEMA_VERSION = 18`, migration tự chạy trong `Database.migrate()`.
+`SCHEMA_VERSION = 20`, migration tự chạy trong `Database.migrate()`.
 Migration 18 bật `publish_enabled=1` cho toàn bộ tài khoản hiện có một lần
 (qua giai đoạn test); tài khoản tạo mới mặc định **Cho phép app bấm Đăng** =
 bật, người dùng vẫn tắt lại được và lần migrate sau không ghi đè.
+Migration 19 đặt `delete_rendered_after_upload=0` một lần cho tài khoản hiện
+có (mặc định tắt).
+Migration 20 không đổi dữ liệu: chỉ thêm cột `download_quality` mặc định `''`
+(tài khoản cũ theo Cài đặt chung).
 
 Các cột quan trọng:
 
@@ -237,7 +241,13 @@ Các cột quan trọng:
     `background_path` (dialog tài khoản chỉ còn `''` = nền đen, `blur` = nền
     mờ; giá trị đường dẫn cũ vẫn được pipeline dùng nếu chưa sửa tài khoản),
     `output_dir`, `notification_sound`, `bell_enabled`
-    (mặc định 1; tắt thì tài khoản không kêu chuông khi nhận video mới)
+    (mặc định 1; tắt thì tài khoản không kêu chuông khi nhận video mới),
+    `delete_source_after_cut` / `delete_rendered_after_upload`
+    (`delete_source_after_cut` mặc định 1: xóa file video gốc sau khi cắt
+    xong; `delete_rendered_after_upload` mặc định 0: không tự xóa file đã cắt
+    sau khi đăng, người dùng tích mới bật),
+    `download_quality` (`''` = theo Cài đặt chung; preset giống Cài đặt,
+    áp dụng khi tải video cho đúng tài khoản nhận video)
   - caption: `caption_mode` (`''` = theo global, `fixed`, `ai`), `caption_text`
     (legacy), `hashtags`, `caption_hashtags_only` (1 = chỉ nhập hashtag lên mô
     tả TikTok, bỏ title/part; nguồn AI lấy hashtag AI sinh, còn lại lấy
@@ -403,6 +413,19 @@ chung ở `Settings`, cột tài khoản chỉ còn làm fallback.
   riêng từng chiều (chiều cao 140% cao lên thật, có thể giãn không đều). Nếu
   bằng nhau: dùng fit/crop/pad như cũ.
 - Tên file: `{title}_{N}.mp4` trong `output_dir` của tài khoản (1 phần vẫn `_1`).
+- Dọn file theo tài khoản (mặc định bật):
+  - `delete_source_after_cut=1`: sau khi render xong **tất cả** các phần, xóa
+    file `download` gốc. Nếu còn job `process` khác đang chờ/đang chạy cho cùng
+    video thì job cuối cùng mới xóa.
+  - `delete_rendered_after_upload=1`: chỉ xóa file `rendered` của phần đã có
+    `upload_task` status `completed` (đã đánh dấu đã đăng), gồm đăng tự động,
+    task `posting` chốt sau crash và bấm **Đánh dấu đã đăng** trong Hàng đợi.
+    Chỉ xóa khi profile GPM của tài khoản đã đóng; nếu profile còn mở thì chờ,
+    `_stop_profile_if_idle` gọi `UploadHandler.delete_posted_rendered()` ngay
+    sau khi đóng profile để dọn các phần đã đăng. Không xóa khi còn
+    `upload_task` khác ở trạng thái `pending`/`posting`/`test_ready` dùng cùng
+    file. Lỗi xóa ghi event WARNING, không làm hỏng job. Đã xóa thì **Thu hồi
+    đã đăng** không còn file để đăng lại.
 - Caption overlay (bật bằng `overlay_enabled` của tài khoản):
   - Font **Arial Bold** (`arialbd.ttf`), fallback Arial.
   - Nền trắng bo góc 18px, ôm chữ, padding 10px, chữ đen.
@@ -504,6 +527,16 @@ thứ tự từng video vẫn download → process → upload.
   dùng, không theo cờ này. Riêng job `download` lỗi yêu cầu cookie YouTube
   (`Sign in to confirm`, `--cookies`, file cookie thiếu) luôn dừng ngay ở
   `failed`, không retry dù chọn `retry`.
+
+- **Cài đặt → Dọn dẹp file** có 2 nút thủ công: xóa tất cả file `download`
+  (video gốc đã tải) hoặc tất cả file `rendered` (video đã cắt). Bấm nút là
+  hiện hộp xác nhận, đồng ý thì xóa ngay, **không cần bấm Bắt đầu** pipeline.
+  Khi pipeline đang chạy, nút chỉ chạy nếu `pipeline_has_active_jobs()` = false
+  (không job `queued`/`leased`/`retry_wait` và không `upload_tasks`
+  `pending`/`posting`); còn bận thì báo cảnh báo, không xóa. Khi pipeline đã
+  dừng thì không cần điều kiện này; hộp xác nhận không hoàn tác là đủ. Chỉ xóa
+  file trên đĩa theo `artifacts.path`, giữ lịch sử DB; toast + Nhật ký ghi số
+  file đã xóa.
 
 Upload cùng một tài khoản bị khóa bằng `threading.Lock` cấp class
 (`UploadHandler._account_lock`), tránh mở trùng GPM profile. Manual upload dùng
@@ -656,7 +689,14 @@ chung khóa này.
   theo dõi; video trùng WebSub tự bỏ qua. Trình duyệt phải bật thông báo YouTube.
 - Cài đặt → **Chất lượng tải video**: `best` (mọi độ phân giải, file lớn nhất),
   `av1_1080` (AV1 1080p, nhỏ nhất), `h264_1080` (H.264 1080p, tương thích),
-  `av1_720` (AV1 720p, nhẹ nhất). Đầu ra cuối vẫn 1080×1920.
+  `av1_720` (AV1 720p, nhẹ nhất), `h264_720` (H.264 720p, nhẹ và tương thích).
+  Đầu ra cuối vẫn 1080×1920.
+- Mỗi tài khoản TikTok có **Chất lượng tải video** riêng trong dialog tài
+  khoản, mặc định **Theo Cài đặt chung**. Khi tải, tài khoản nhận video
+  (`media_items.upload_account_id`; video dùng link hoặc task test thì
+  `test_account_id` trong job) thắng; để trống thì dùng Cài đặt chung.
+  Kênh có nhiều tài khoản khác chất lượng: video đã gán tài khoản ở bước nhận
+  video nên dùng đúng chất lượng của tài khoản đó.
 - Cài đặt → **Tự chạy Cloudflare quick tunnel**: bật để app tự tải cloudflared,
   chạy tunnel và dùng URL cho WebSub; không cần nhập domain. Mặc định tắt.
 - Cài đặt → **Cập nhật yt-dlp / Cập nhật cloudflared**: mỗi binary chọn riêng

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...regions import COUNTRIES, region_display
-from ...services import BLUR_BACKGROUND
+from ...services import BLUR_BACKGROUND, DOWNLOAD_QUALITY_CHOICES
 
 
 class AccountDialog(QDialog):
@@ -152,6 +152,14 @@ class AccountDialog(QDialog):
         account_form.addRow("Giới hạn đăng/ngày", self.daily_limit)
 
         processing_form = section("Xử lý video")
+        self.download_quality = QComboBox()
+        self.download_quality.addItem("Theo Cài đặt chung", "")
+        for label, value in DOWNLOAD_QUALITY_CHOICES:
+            self.download_quality.addItem(label, value)
+        self.download_quality.setToolTip(
+            "Chất lượng tải video cho tài khoản này. Để \"Theo Cài đặt chung\" "
+            "dùng lựa chọn ở Cài đặt.")
+        processing_form.addRow("Chất lượng tải video", self.download_quality)
         self.speed = QDoubleSpinBox()
         self.speed.setRange(0.25, 4.0)
         self.speed.setSingleStep(0.05)
@@ -236,6 +244,18 @@ class AccountDialog(QDialog):
         storage_form.addRow(
             "Thư mục video đã cắt", self._path_row(self.output_dir, "dir"))
 
+        self.delete_source_after_cut = QCheckBox("Xóa video gốc sau khi cắt xong")
+        self.delete_source_after_cut.setChecked(True)
+        self.delete_source_after_cut.setToolTip(
+            "Xóa file video tải về sau khi đã cắt xong tất cả các phần.")
+        storage_form.addRow("", self.delete_source_after_cut)
+
+        self.delete_rendered_after_upload = QCheckBox(
+            "Xóa video đã cắt sau khi đăng xong")
+        self.delete_rendered_after_upload.setToolTip(
+            "Xóa file video đã cắt của tài khoản này sau khi TikTok đăng xong.")
+        storage_form.addRow("", self.delete_rendered_after_upload)
+
         self.bell_enabled = QCheckBox("Bật chuông khi nhận video mới")
         self.bell_enabled.setChecked(True)
         self.bell_enabled.setToolTip(
@@ -302,6 +322,12 @@ class AccountDialog(QDialog):
             self.bell_enabled.setChecked(
                 bool(bell_enabled) if bell_enabled is not None else True)
             self.notification_sound.setText(account.get("notification_sound") or "")
+            self.delete_source_after_cut.setChecked(
+                bool(account.get("delete_source_after_cut", 1)))
+            self.delete_rendered_after_upload.setChecked(
+                bool(account.get("delete_rendered_after_upload", 0)))
+            self.download_quality.setCurrentIndex(max(0, self.download_quality.findData(
+                str(account.get("download_quality") or ""))))
 
         # Known profiles: the user picks one. Without any profile list, keep the
         # old behaviour of a fresh uuid so adding accounts still works offline.
@@ -397,4 +423,7 @@ class AccountDialog(QDialog):
             "output_dir": self.output_dir.text().strip(),
             "notification_sound": self.notification_sound.text().strip(),
             "bell_enabled": self.bell_enabled.isChecked(),
+            "delete_source_after_cut": self.delete_source_after_cut.isChecked(),
+            "delete_rendered_after_upload": self.delete_rendered_after_upload.isChecked(),
+            "download_quality": str(self.download_quality.currentData() or ""),
         }

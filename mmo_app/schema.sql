@@ -40,7 +40,10 @@ CREATE TABLE IF NOT EXISTS tiktok_accounts(
  publish_enabled INTEGER, one_source_per_day INTEGER NOT NULL DEFAULT 0,
  ai_api_url TEXT NOT NULL DEFAULT '', ai_api_key TEXT NOT NULL DEFAULT '',
  ai_model TEXT NOT NULL DEFAULT '', ai_system_prompt TEXT NOT NULL DEFAULT '',
- trim_start_seconds INTEGER NOT NULL DEFAULT 0, trim_end_seconds INTEGER NOT NULL DEFAULT 0);
+ trim_start_seconds INTEGER NOT NULL DEFAULT 0, trim_end_seconds INTEGER NOT NULL DEFAULT 0,
+ delete_source_after_cut INTEGER NOT NULL DEFAULT 1,
+ delete_rendered_after_upload INTEGER NOT NULL DEFAULT 0,
+ download_quality TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS channel_routes(
  id INTEGER PRIMARY KEY, name TEXT NOT NULL, account_id INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 1,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,

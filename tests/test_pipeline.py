@@ -444,6 +444,46 @@ class PipelineDatabaseTests(unittest.TestCase):
         self.assertEqual("downloaded", status)
         self.assertEqual(1, process_jobs)
 
+    def test_download_quality_follows_account_override(self):
+        binary = Path(self.settings.data_dir) / "bin" / "yt-dlp.exe"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"binary")
+        output_path = (
+            Path(self.settings.download_dir) / "UCquality" /
+            "Downloaded [q720000001].mp4")
+        calls = []
+
+        def fake_run(args, timeout=None):
+            calls.append(list(args))
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"mp4")
+            return services.subprocess.CompletedProcess(
+                args, 0, stdout=f"{output_path}\n", stderr="")
+
+        original_run = DownloadHandler._run_ytdlp_binary
+        try:
+            DownloadHandler._run_ytdlp_binary = staticmethod(fake_run)
+            with self.db.connect() as connection:
+                account_id = connection.execute(
+                    """INSERT INTO tiktok_accounts(name,download_quality)
+                       VALUES ('Quality','h264_720')""").lastrowid
+                media_id = connection.execute(
+                    """INSERT INTO media_items(
+                         youtube_video_id,channel_id,title,source_url,
+                         upload_account_id)
+                       VALUES ('q720000001','UCquality','Downloaded',
+                               'https://www.youtube.com/watch?v=q720000001',?)""",
+                    (account_id,)).lastrowid
+            DownloadHandler(self.db, self.settings).run(
+                {"media_item_id": media_id})
+        finally:
+            DownloadHandler._run_ytdlp_binary = staticmethod(original_run)
+        download_args = calls[-1]
+        fmt = download_args[download_args.index("-f") + 1]
+        self.assertEqual(services.DOWNLOAD_FORMATS["h264_720"], fmt)
+        self.assertIn("avc1", fmt)
+        self.assertIn("height<=720", fmt)
+
     def test_download_propagates_test_payload_to_process_job(self):
         output_path = Path(self.settings.download_dir) / "test-account" / "Downloaded [testjob0001].mp4"
 
@@ -2830,10 +2870,144 @@ INSERT INTO tiktok_accounts(id,name,publish_enabled) VALUES (1,'A',0),(2,'B',NUL
         self.assertEqual("bell.wav", options.notification_sound)
         self.assertTrue(options.split_enabled)
         self.assertTrue(options.overlay_enabled)
+        self.assertTrue(options.delete_source_after_cut)
         self.assertEqual(
             Path("D:/out") / "Demo title_2.mp4",
             ProcessHandler.output_path(Path(options.output_dir), "Demo title", 2),
         )
+
+    def test_delete_source_after_cut_waits_for_last_process_job(self):
+        source = Path(self.temp.name) / "source.mp4"
+        source.write_bytes(b"video")
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Source')").lastrowid
+        self.db.enqueue("process", media_id, "process:first")
+        other_id = self.db.enqueue("process", media_id, "process:second")
+        job = self.db.claim("worker", ("process",))
+        handler = ProcessHandler(self.db, self.settings)
+        handler._delete_source_after_cut(job, media_id, source)
+        self.assertTrue(source.is_file())
+        self.db.cancel_job(other_id)
+        handler._delete_source_after_cut(job, media_id, source)
+        self.assertFalse(source.exists())
+
+    def test_upload_deletes_cut_file_only_when_no_task_waits(self):
+        cut = Path(self.temp.name) / "part_1.mp4"
+        cut.write_bytes(b"video")
+        with self.db.connect() as connection:
+            done_account = connection.execute(
+                """INSERT INTO tiktok_accounts(name,delete_rendered_after_upload)
+                   VALUES ('Done',1)""").lastrowid
+            waiting_account = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Waiting')").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Cut')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path,segment_index)
+                   VALUES (?,'rendered',?,1)""",
+                (media_id, str(cut))).lastrowid
+            task_id = connection.execute(
+                """INSERT INTO upload_tasks(
+                     media_item_id,artifact_id,account_id,status)
+                   VALUES (?,?,?,'completed')""",
+                (media_id, artifact_id, done_account)).lastrowid
+            waiting_id = connection.execute(
+                """INSERT INTO upload_tasks(
+                     media_item_id,artifact_id,account_id)
+                   VALUES (?,?,?)""",
+                (media_id, artifact_id, waiting_account)).lastrowid
+        handler = UploadHandler(self.db, self.settings)
+        handler.delete_posted_rendered(self.db, done_account)
+        self.assertTrue(cut.is_file())
+        with self.db.connect() as connection:
+            connection.execute(
+                "UPDATE upload_tasks SET status='completed' WHERE id=?",
+                (waiting_id,))
+        handler.delete_posted_rendered(self.db, done_account)
+        self.assertFalse(cut.exists())
+
+    def test_delete_rendered_after_post_respects_account_flag(self):
+        cut = Path(self.temp.name) / "keep_1.mp4"
+        cut.write_bytes(b"video")
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(name,delete_rendered_after_upload)
+                   VALUES ('Keep',0)""").lastrowid
+            default_id = connection.execute(
+                "INSERT INTO tiktok_accounts(name) VALUES ('Default')").lastrowid
+            self.assertEqual(
+                0,
+                connection.execute(
+                    """SELECT delete_rendered_after_upload
+                       FROM tiktok_accounts WHERE id=?""",
+                    (default_id,)).fetchone()[0])
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Keep')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path,segment_index)
+                   VALUES (?,'rendered',?,1)""",
+                (media_id, str(cut))).lastrowid
+            connection.execute(
+                """INSERT INTO upload_tasks(
+                     media_item_id,artifact_id,account_id,status)
+                   VALUES (?,?,?,'completed')""",
+                (media_id, artifact_id, account_id))
+        UploadHandler.delete_posted_rendered(self.db, account_id)
+        self.assertTrue(cut.is_file())
+
+    def test_delete_rendered_after_post_waits_for_profile_close(self):
+        cut = Path(self.temp.name) / "closed_1.mp4"
+        cut.write_bytes(b"video")
+        with self.db.connect() as connection:
+            account_id = connection.execute(
+                """INSERT INTO tiktok_accounts(
+                     name,gpm_profile_id,delete_rendered_after_upload)
+                   VALUES ('Closed','profile-test',1)""").lastrowid
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Closed')").lastrowid
+            artifact_id = connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path,segment_index)
+                   VALUES (?,'rendered',?,1)""",
+                (media_id, str(cut))).lastrowid
+            connection.execute(
+                """INSERT INTO upload_tasks(
+                     media_item_id,artifact_id,account_id,status)
+                   VALUES (?,?,?,'completed')""",
+                (media_id, artifact_id, account_id))
+        with mock.patch.object(
+                UploadHandler, "_open_profile_ids", {"profile-test"}):
+            UploadHandler.delete_posted_rendered(self.db, account_id)
+        self.assertTrue(cut.is_file())
+        with mock.patch.object(UploadHandler, "_open_profile_ids", set()):
+            UploadHandler.delete_posted_rendered(self.db, account_id)
+        self.assertFalse(cut.exists())
+
+    def test_manual_cleanup_only_runs_when_idle_and_by_kind(self):
+        source = Path(self.temp.name) / "source.mp4"
+        cut = Path(self.temp.name) / "cut_1.mp4"
+        source.write_bytes(b"video")
+        cut.write_bytes(b"video")
+        with self.db.connect() as connection:
+            media_id = connection.execute(
+                "INSERT INTO media_items(title) VALUES ('Cleanup')").lastrowid
+            connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'download',?)""", (media_id, str(source)))
+            connection.execute(
+                """INSERT INTO artifacts(media_item_id,kind,path)
+                   VALUES (?,'rendered',?)""", (media_id, str(cut)))
+        self.assertFalse(services.pipeline_has_active_jobs(self.db))
+        job_id = self.db.enqueue("download", media_id, "download:cleanup")
+        self.assertTrue(services.pipeline_has_active_jobs(self.db))
+        self.db.cancel_job(job_id)
+        self.assertFalse(services.pipeline_has_active_jobs(self.db))
+        self.assertEqual(1, services.delete_artifact_files(self.db, "rendered"))
+        self.assertFalse(cut.exists())
+        self.assertTrue(source.is_file())
+        self.assertEqual(1, services.delete_artifact_files(self.db, "download"))
+        self.assertFalse(source.exists())
+        self.assertEqual(0, services.delete_artifact_files(self.db, "download"))
 
     def test_channel_speed_override_wins_and_empty_inherits_account(self):
         with self.db.connect() as connection:

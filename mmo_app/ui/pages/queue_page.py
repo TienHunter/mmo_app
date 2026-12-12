@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...application import Application
+from ...services import UploadHandler
 from ..components import CopyableTable, TablePager, TableSorter, show_toast
 from ..services.repository import UIRepository, format_local_time
 
@@ -166,6 +167,8 @@ class QueuePage(QWidget):
             if task["is_test"] or task["status"] == "completed":
                 continue
             if self.repository.mark_upload_task_posted(task):
+                UploadHandler.delete_posted_rendered(
+                    self.application.database, int(task["account_id"]))
                 marked += 1
         if not marked:
             show_toast(
